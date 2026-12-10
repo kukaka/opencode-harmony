@@ -14,8 +14,9 @@ for(const [id,panel]of[['open-usage','usage-panel'],['open-fork','fork-panel'],[
  await tap(await reveal(id));await wait(panel);await wait('native-back');await tap('native-back');await wait('more-functions-page');
 }
 await back();await wait('chat-input');
-const test=await control('ui-phase?phase=thinking');await pause(1800);await wait('reasoning-content-'+test.id);
+const test=await control('ui-phase?phase=thinking');await pause(1800);await wait('reasoning-toggle-'+test.id);assert.ok(!find('reasoning-content-'+test.id));
 await control('ui-phase?phase=answer');await pause(1800);await wait('reasoning-toggle-'+test.id);assert.ok(!find('reasoning-content-'+test.id));
+await tap(await reveal('reasoning-toggle-'+test.id));await wait('tool-row-'+test.toolID);
 await tap(await reveal('tool-row-'+test.toolID));await wait('native-back');await wait('tool-request');await wait('tool-response');
 await control('ui-phase?phase=tool-done');await pause(1800);assert.match(find('tool-response').text,/verified sample only/);await shot('luminous-tool');await back();
 await shot('luminous-chat');

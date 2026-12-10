@@ -57,13 +57,14 @@ if(mode==='home'){
 }else if(mode==='sidebar'){
  if(!nativeFind('sidebar-dismiss'))await click('open-sidebar');await waitFor('history-search');assert.ok(find('nav-connections'));assert.ok(!nativeFind('nav-review'));assert.ok(!nativeFind('close-sidebar'));await shot('ui-sidebar');const outside=bounds(nativeFind('sidebar-dismiss'));cmd('shell','uitest uiInput click '+Math.round((outside[0]+outside[2])/2)+' '+Math.round((outside[1]+outside[3])/2));await pause(650);assert.ok(!nativeFind('sidebar-dismiss'));await click('open-sidebar');await waitFor('history-search');cmd('shell','uitest uiInput keyEvent Back');await pause(650);assert.ok(find('open-menu'));assert.ok(!nativeFind('sidebar-dismiss'));console.log('PASS native history-only sidebar, outside dismissal and system-back dismissal.');
 }else if(mode==='thinking'){
- const test=await control('ui-phase?phase=thinking');writeFileSync('.test/ui-case.json',JSON.stringify(test));await pause(1800);assert.ok(find('reasoning-content-'+test.id));await shot('ui-thinking');
- await control('ui-phase?phase=answer');await pause(1800);assert.ok(!find('reasoning-content-'+test.id));assert.ok(find('reasoning-toggle-'+test.id));assert.ok(!find('tool-details'));assert.ok(find('tool-row-'+test.toolID));await shot('ui-answer');console.log('PASS thinking expands live, collapses at reasoning end, tools stay compact.');
+ const test=await control('ui-phase?phase=thinking');writeFileSync('.test/ui-case.json',JSON.stringify(test));await pause(1800);assert.ok(!find('reasoning-content-'+test.id));assert.ok(find('reasoning-toggle-'+test.id));assert.ok(find('activity-summary-'+test.id));await shot('ui-thinking');
+ await control('ui-phase?phase=answer');await pause(1800);assert.ok(!find('reasoning-content-'+test.id));assert.ok(find('reasoning-toggle-'+test.id));assert.ok(!find('tool-details'));assert.ok(!find('tool-row-'+test.toolID));await shot('ui-answer');console.log('PASS activity summary stays collapsed by default; tools stay grouped.');
 }else if(mode==='details'){
  const test=JSON.parse(readFileSync('.test/ui-case.json','utf8'));
- await click('reasoning-toggle-'+test.id);assert.ok(find('reasoning-content-'+test.id));await click('reasoning-toggle-'+test.id);assert.ok(!find('reasoning-content-'+test.id));
- await click('tool-row-'+test.toolID);assert.ok(find('tool-request'));assert.ok(find('tool-response'));await shot('ui-tool-running');
- await control('ui-phase?phase=tool-done');await pause(1800);assert.ok((find('tool-response').text||'').includes('verified sample only'));await shot('ui-tool-completed');cmd('shell','uitest uiInput keyEvent Back');await pause(400);console.log('PASS independent reasoning toggle and live tool page updates.');
+ await clickNode(await reveal('reasoning-toggle-'+test.id));assert.ok(find('reasoning-content-'+test.id));await reveal('tool-row-'+test.toolID);
+ await clickNode(await reveal('tool-row-'+test.toolID));assert.ok(find('tool-request'));assert.ok(find('tool-response'));await shot('ui-tool-running');
+ await control('ui-phase?phase=tool-done');await pause(1800);assert.ok((find('tool-response').text||'').includes('verified sample only'));await shot('ui-tool-completed');cmd('shell','uitest uiInput keyEvent Back');await pause(400);
+ await clickNode(await reveal('reasoning-toggle-'+test.id));assert.ok(!find('reasoning-content-'+test.id));assert.ok(!find('tool-row-'+test.toolID));console.log('PASS activity expands to reasoning and tool rows, then collapses again.');
 }else if(mode==='menu'){
  await click('open-menu');await click('menu-connections');await pause(700);await waitFor('add-server');assert.ok(find('add-server'));assert.ok(!find('open-sidebar'),'Sidebar control covers destination back button');await shot('ui-connections');await click('native-back');await pause(1500);assert.ok(find('chat-input'));console.log('PASS management navigation returns with the native back button unobstructed.');
 }else if(mode==='question'){

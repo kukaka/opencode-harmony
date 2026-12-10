@@ -16,7 +16,7 @@ import { ServerConfig, ProjectItem, SessionItem, ModelItem, ChatMessage, Interac
 import { TaskNotification, TaskNotifySink, NoopTaskNotifier, NotificationLedger, NotificationKind, NotificationTarget,
   pendingNotificationKind, completionEventID, taskNotificationKind, isQuietReminder } from '../domain/Notifications';
 
-interface CreateRequest { title: string; location: LocationRequest; }
+interface CreateRequest { id: string; title: string; location: LocationRequest; }
 interface LocationRequest { directory: string; }
 interface PromptRequest { id: string; text: string; delivery: string; resume: boolean; files?: PromptFile[]; }
 interface ModelRef { id: string; providerID: string; variant?: string; }
@@ -342,6 +342,9 @@ export class AppStore {
   private storage: Storage = new Storage();
   private api: Protocol | undefined = undefined;
   private generation: number = 0;
+  // Reuse the id of a create attempt whose response or first open failed, so a
+  // retry returns the same server session instead of leaving another empty one.
+  private pendingCreateID: string = '';
   private streamClose: (() => void) | undefined = undefined;
   private pollTimer: number = -1;
   private retryTimer: number = -1;
@@ -822,7 +825,7 @@ export class AppStore {
     if (!this.stashConversation()) { return false; }
     this.resetBookmarks(); this.bookmarkServerID = '';
     this.pendingEpoch++; this.sessionsEpoch++; this.preferenceEpoch++; this.pendingItems = []; this.pendingError = ''; this.pendingUpdated = 0; this.pendingBusy = false;
-    this.sessionCursor = ''; this.sessionQuery = ''; this.sessionsBusy = false; this.sessionsError = ''; this.sessionPreferences = [];
+    this.sessionCursor = ''; this.sessionQuery = ''; this.sessionsBusy = false; this.sessionsError = ''; this.sessionPreferences = []; this.pendingCreateID = '';
     this.sessionMutationBusy = false; this.sessionPreferenceBusy = false; this.runningSessions = []; this.runningUnknown = false; this.showArchived = false;
     this.cancelExport(); this.agentEpoch++; this.agents = []; this.agentID = ''; this.agentError = ''; this.agentBusy = false; this.agentLoading = false; this.agentUncertain = false;
     this.providers.attach(undefined, '', async (): Promise<void> => {});
@@ -999,21 +1002,73 @@ export class AppStore {
     } catch (e) { if (generation === this.generation) { this.sessionsError = (e as Error).message; this.fail(e as Error); this.openStream(); } }
     finally { if (generation === this.generation) { this.busy = false; } }
   }
+  private newSessionID(): string { return 'ses_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10); }
+  private async rememberPreferredModel(id: string): Promise<void> {
+    if (!this.connected || !id) { return; }
+    const server = this.servers.find((s: ServerConfig) => s.id === this.connected);
+    if (!server || server.preferredModel === id) { return; }
+    this.servers = this.servers.map((s: ServerConfig): ServerConfig => ({ id: s.id, name: s.name, url: s.url,
+      username: s.username, allowHttp: s.allowHttp, useDedicatedTrust: s.useDedicatedTrust,
+      preferredModel: s.id === this.connected ? id : s.preferredModel }));
+    try { await this.storage.saveServers(this.servers); } catch (_) {}
+  }
   async createSession(): Promise<void> {
     if (!this.api || !this.directory || this.busy) { return; }
     if (!this.stashConversation()) { return; }
-    const generation = this.generation; this.busy = true;
-    const preferred = this.servers.find((s: ServerConfig) => s.id === this.connected)?.preferredModel || '';
+    const generation = this.generation; this.busy = true; this.error = '';
+    const stored = this.servers.find((s: ServerConfig) => s.id === this.connected)?.preferredModel || '';
+    // A new conversation inherits the model currently shown for this conversation,
+    // so the server's anonymous default (often a free endpoint) is never used.
+    const preferred = stored && this.models.some((m: ModelItem) => m.id === stored) ? stored :
+      this.modelID && this.models.some((m: ModelItem) => m.id === this.modelID) ? this.modelID : '';
+    const variant = preferred && preferred === this.modelID ? this.modelVariant : '';
+    const id = this.pendingCreateID || this.newSessionID(); this.pendingCreateID = id;
     try {
       const result = object(await this.api.request('/api/session', http.RequestMethod.POST,
-        { title: '新的开发会话', location: { directory: this.directory } } as CreateRequest));
+        { id: id, title: '新的开发会话', location: { directory: this.directory } } as CreateRequest));
       if (generation !== this.generation) { return; }
       const s = object(result['data']);
-      const session: SessionItem = { id: string(s['id']), title: string(s['title'], '新的开发会话'), directory: this.directory, model: '', status: 'idle' };
+      const session: SessionItem = { id: string(s['id'], id), title: string(s['title'], '新的开发会话'), directory: this.directory, model: '', status: 'idle' };
       this.sessions = [session].concat(this.sessions.filter((item: SessionItem) => item.id !== session.id)).slice(0, 50);
+      if (preferred) { await this.rememberPreferredModel(preferred); }
       await this.openSession(session);
-      if (generation + 1 === this.generation && preferred && this.models.some((m: ModelItem) => m.id === preferred)) { await this.chooseModel(preferred); }
+      if (this.sessionID === session.id) {
+        this.pendingCreateID = '';
+        if (preferred) { await this.chooseModel(preferred, variant); }
+      }
     } catch (e) { this.fail(e as Error); } finally { this.busy = false; }
+  }
+  async deleteSession(id: string): Promise<boolean> {
+    if (!this.api || !id || this.busy || this.sessionMutationBusy || this.sessionPreferenceBusy) { return false; }
+    const api = this.api; const server = this.connected; const directory = this.directory;
+    this.sessionMutationBusy = true; this.error = '';
+    try {
+      await api.deleteSession(id);
+      if (api !== this.api || server !== this.connected) { return false; }
+      if (this.pendingCreateID === id) { this.pendingCreateID = ''; }
+      this.sessions = this.sessions.filter((item: SessionItem) => item.id !== id);
+      this.sessionPreferences = this.sessionPreferences.filter((item: SessionPreference) => item.id !== id);
+      this.pendingItems = this.pendingItems.filter((item: PendingItem) => item.sessionID !== id);
+      this.runningSessions = this.runningSessions.filter((value: string) => value !== id);
+      this.runningTokens.delete(id);
+      const prefix = server + '\n' + directory + '\n' + id;
+      this.compactRecords.delete(prefix); this.unknownForks.delete(prefix);
+      this.conversationMemory.remove(server, directory, id);
+      const config = api.config;
+      if (config) { try { await this.transcriptCache.remove(config, directory, id); this.refreshCacheSize(); } catch (_) { this.cacheNotice = '会话已删除，本机缓存未完全清理'; } }
+      if (this.sessionID === id) {
+        this.clearTimeline(); this.cancelExport(); this.generation++; this.streamClose?.(); this.streamClose = undefined;
+        this.sessionID = ''; this.sessionTitle = ''; this.modelID = ''; this.modelVariant = ''; this.agentID = '';
+        this.draft = ''; this.attachments = []; this.pendingSend = undefined;
+        this.draftRevision++; this.draftDirty = false; this.draftRestored = false; this.draftNotice = '';
+        this.working = false; this.interrupting = false; this.pane = 'projects'; this.resetSessionControl();
+        if (server) { this.storage.position(server, directory, '').catch((e: Error) => this.fail(e)); }
+      }
+      try { await this.storage.saveSessionPreferences(server, this.sessionPreferences); }
+      catch (_) { this.error = '会话已删除，本机置顶/归档记录暂未保存。'; }
+      return true;
+    } catch (e) { if (api === this.api) { this.fail(e as Error); } return false; }
+    finally { if (api === this.api) { this.sessionMutationBusy = false; } }
   }
   async openSession(session: SessionItem): Promise<void> {
     if (!this.api || !this.stashConversation()) { return; }
@@ -1106,7 +1161,7 @@ export class AppStore {
         const model = object(detail['model']);
         if (selection === this.selectionEpoch) {
           this.agentID = string(detail['agent']);
-          this.modelVariant = string(model['variant']);
+          this.modelVariant = string(model['variant']) === 'default' ? '' : string(model['variant']);
           if (model['id']) {
             if (this.modelUncertain && this.error === '模型设置结果待核对，请同步后再继续') { this.error = ''; }
             this.modelUncertain = false;
@@ -1442,6 +1497,7 @@ export class AppStore {
     return this.persistModelPreferences(setModelFavorite(this.modelPreferences, id, favorite));
   }
   async chooseModel(id: string, variant: string = ''): Promise<boolean> {
+    if (variant === 'default') { variant = ''; }
     if (!this.api || !this.sessionID || this.modelBusy || this.modelPreferencesBusy || this.agentBusy || this.agentUncertain || this.forkBusy || this.compactionBusy) { return false; }
     if (this.modelUncertain) { this.error = '模型设置结果待核对，请先同步再选择'; return false; }
     if (this.pendingSend) { this.error = '请先核对上一次发送结果，再切换模型或思考程度'; return false; }
@@ -1460,8 +1516,9 @@ export class AppStore {
       const detail = object(object(await api.request(this.sessionPath()))['data']); const confirmed = object(detail['model']);
       if (generation !== this.generation) { return false; }
       if (!confirmed['id']) { throw new Error('模型设置结果待核对，请同步后重试'); }
-      this.selectionEpoch++; this.modelID = string(confirmed['providerID']) + '/' + string(confirmed['id']); this.modelVariant = string(confirmed['variant']); this.modelUncertain = false;
-      if (this.modelID !== id || this.modelVariant !== variant) { this.error = '服务器未确认所选模型或思考程度，请同步后重试'; return false; }
+      const confirmedVariant = string(confirmed['variant']) === 'default' ? '' : string(confirmed['variant']);
+      this.selectionEpoch++; this.modelID = string(confirmed['providerID']) + '/' + string(confirmed['id']); this.modelVariant = confirmedVariant; this.modelUncertain = false;
+      if (this.modelID !== id || confirmedVariant !== variant) { this.error = '服务器未确认所选模型或思考程度，请同步后重试'; return false; }
       if (this.connected) {
         this.servers = this.servers.map((s: ServerConfig): ServerConfig => ({ id: s.id, name: s.name, url: s.url,
           username: s.username, allowHttp: s.allowHttp, useDedicatedTrust: s.useDedicatedTrust,

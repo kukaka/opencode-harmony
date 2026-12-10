@@ -1,12 +1,12 @@
 // Native floating chat acceptance. Writes are limited to the selected local fixture.
 import assert from 'node:assert/strict';
-import {tap,find,wait,back,pause,input,layout,bounds,cmd,shot,menu,dismissKeyboard,keyboardVisible} from './native-driver.mjs';
+import {tap,reveal,find,wait,back,pause,input,layout,bounds,cmd,shot,menu,dismissKeyboard,keyboardVisible} from './native-driver.mjs';
 const endpoint='http://127.0.0.1:'+(process.env.OPENCODE_FIXTURE_PORT||4210), density=Number(process.env.UI_DENSITY||3.5);
 await wait('本机测试模型',45000);assert.equal(find('model-select')?.text,'本机测试模型','Select the loopback fixture first');
 const state=async()=>await(await fetch(endpoint+'/__test/state')).json();
 const prompts=(await state()).receipts.filter(r=>r.path.endsWith('/prompt')).length;
-let lastTool='';
-const phase=async name=>{const response=await fetch(endpoint+'/__test/ui-phase?phase='+name,{method:'POST'});assert.equal(response.status,200);const event=await response.json();if(name==='tool-done')lastTool=event.toolID;await pause(1700);};
+let lastTool='',lastMessage='';
+const phase=async name=>{const response=await fetch(endpoint+'/__test/ui-phase?phase='+name,{method:'POST'});assert.equal(response.status,200);const event=await response.json();if(name==='tool-done'){lastTool=event.toolID;lastMessage=event.id;}await pause(1700);};
 function geometry(){
  const nodes=layout(),get=id=>{const n=find(id,nodes);assert.ok(n,id+' must be visible');return bounds(n);};
  const stage=get('chat-stage'),list=get('conversation-list'),heading=get('chat-heading'),title=get('conversation-title'),agent=get('agent-select'),composer=get('chat-composer'),field=get('composer-field'),status=get('chat-status'),add=get('attachment-add'),send=get(find('stop-button',nodes)?'stop-button':'send-button'),draft=get('chat-input');
@@ -23,7 +23,7 @@ await phase('thinking');assert.match(find('chat-status')?.text||'',/生成/);con
 await phase('answer');await phase('tool-done');assert.doesNotMatch(find('chat-status')?.text||'',/生成/);const idle=geometry();
 assert.ok(Math.abs(idle.field[3]-working.field[3])<=density,'Changing task state must not lift the composer');
 for(let i=0;i<3;i++){await phase('thinking');await phase('answer');await phase('tool-done');}
-await wait('tool-row-'+lastTool);assert.ok(bounds(find('tool-row-'+lastTool))[3]<=bounds(find('composer-field'))[1],'The final tool result must remain fully readable above the composer');
+await tap(await reveal('reasoning-toggle-'+lastMessage));await reveal('tool-row-'+lastTool);assert.ok(bounds(find('tool-row-'+lastTool))[3]<=bounds(find('composer-field'))[1],'The final tool result must remain fully readable above the composer');
 await shot('floating-chat-dark');
 let {list}=geometry();const x=Math.round((list[0]+list[2])/2);
 cmd('shell','uitest uiInput swipe '+x+' '+Math.round(list[1]+220*density)+' '+x+' '+Math.round(list[3]-130*density)+' 450');await pause(650);

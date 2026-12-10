@@ -55,7 +55,7 @@ export struct MessageBookmarksPanel {
             }.id('bookmark-item-' + index).width('100%').backgroundColor(Color.Transparent).border({ width: 0.5, color: C.glass_stroke }).borderRadius(18).onClick(() => { this.selectedID = item.id; }) }
           }, (item: MessageBookmark): string => item.id)
           if (this.store.bookmarksReady && !findBookmarks(this.store.bookmarks, this.query).length) {
-            ListItem() { Text(this.query.trim() ? '没有匹配的收藏' : '在消息旁点“收藏”，把值得留存的内容保存到这里。').id('bookmark-empty').fontSize(14).lineHeight(22).fontColor(C.secondary).padding(20) }
+            ListItem() { Text(this.query.trim() ? '没有匹配的收藏' : '暂无收藏。').id('bookmark-empty').fontSize(14).lineHeight(22).fontColor(C.secondary).padding(20) }
           }
         }.layoutWeight(1).width('100%').padding({ left: 20, right: 20 })
         Text('最多 100 条，本机加密保存。清理缓存或移除连接会保留收藏，重新添加相同地址与账号后可查看；可在详情中取消收藏。').fontSize(12).lineHeight(18).fontColor(C.secondary).padding({ left: 20, right: 20, bottom: 16 }).width('100%')

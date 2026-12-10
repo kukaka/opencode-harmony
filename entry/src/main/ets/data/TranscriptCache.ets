@@ -172,6 +172,12 @@ export class TranscriptCache implements TranscriptCachePort, TextDraftPort, Mess
       const server = await this.server(config); await this.db.executeSql('DELETE FROM bookmarks WHERE key=? AND server=?', [await this.hash(JSON.stringify([server, id])), server]);
     });
   }
+  remove(config: ServerConfig, directory: string, id: string): Promise<void> {
+    return this.serial(async (): Promise<void> => {
+      const key = await this.key(config, directory, id);
+      await this.db?.executeSql('DELETE FROM entries WHERE key IN (?,?)', [key, 'draft:' + key]);
+    });
+  }
   removeServer(config: ServerConfig): Promise<void> {
     return this.serial(async (): Promise<void> => {
       const server = await this.server(config);

@@ -38,7 +38,8 @@ import { NotificationCenter } from '../presentation/NotificationCenter';
 import { ReminderSettingsView } from '../components/ReminderSettingsView';
 import { NotificationTarget, ReminderGroup, parseNotificationLaunch } from '../domain/Notifications';
 import { ServerConfig, ProjectItem, SessionItem, ChatMessage, ToolItem, Interaction, FormField, Choice,
-  ModelItem, FileItem, DiffItem, DiffLine, TurnItem, PendingItem, pendingKey, diffKey, parseDiff, visibleFormFields, messageKey, interactionKey, reasoningInProgress, toolStatus } from '../domain/Core';
+  ModelItem, FileItem, DiffItem, DiffLine, TurnItem, PendingItem, pendingKey, diffKey, parseDiff, visibleFormFields, messageKey, interactionKey, reasoningInProgress, toolStatus,
+  conversationTurns, conversationLocation } from '../domain/Core';
 
 @Entry
 @Component
@@ -110,6 +111,11 @@ struct Index {
     this.getUIContext().showAlertDialog({ title: '移除连接', message: '从本机移除“' + server.name + '”的配置、凭据和会话位置。服务器任务与聊天历史仍会保留。本机消息收藏也会保留，重新添加相同地址与账号后可查看。',
       primaryButton: { value: '取消', action: (): void => {} }, secondaryButton: { value: '移除', action: (): void => { this.store.removeServer(server.id); } } });
   }
+  private confirmDeleteSession(session: SessionItem): void {
+    this.getUIContext().showAlertDialog({ title: '删除会话', message: '将从服务器永久删除“' + session.title + '”及其全部消息，无法恢复。',
+      primaryButton: { value: '取消', action: (): void => {} },
+      secondaryButton: { value: '删除', action: (): void => { this.store.deleteSession(session.id).then((deleted: boolean): void => { if (deleted) { this.toolSheetOpen = false; } }); } } });
+  }
   private confirmCompaction(): void {
     const scope = this.store.exportScope();
     this.getUIContext().showAlertDialog({ title: '压缩上下文', message: '将调用当前模型生成摘要，可能产生费用。是否继续？', primaryButton: { value: '取消', action: (): void => {} },
@@ -159,11 +165,6 @@ struct Index {
     const index = this.previewIndex(); this.store.removeAttachment(this.selectedAttachment.id);
     const next = this.store.attachments[Math.min(index, this.store.attachments.length - 1)]; if (next) { this.openAttachment(next, true); } else { this.closePanel(); }
   }
-  private async favoriteMessage(message: ChatMessage): Promise<void> {
-    const previous = this.store.isBookmarked(message.id);
-    if (await this.store.toggleBookmark(message)) { this.toast(previous ? '已取消收藏' : '已加密收藏消息正文'); }
-    else { this.toast(this.store.bookmarkError || '收藏暂不可用，请在消息收藏页重新读取'); }
-  }
   private async bookmarkContext(item: MessageBookmark): Promise<void> {
     if (await this.store.openBookmarkSession(item)) {
       if (this.store.messages.some((message: ChatMessage): boolean => message.id === item.messageID)) { this.locateMessage({ id: item.messageID, label: '', role: item.role, before: '', match: '', after: '' }); }
@@ -189,18 +190,15 @@ struct Index {
   private attachmentEpoch: number = 0;
   @State draftPreview: boolean = false;
   private locateMessage(hit: ConversationHit): void {
-    const scope = this.store.exportScope(); const index = this.store.messages.findIndex((m: ChatMessage) => m.id === hit.id);
-    if (index < 0) { this.toast('消息已移出加载范围，请重新查找'); return; }
-    this.navigate('chat'); this.follow = false; this.focusedMessage = hit.id;
+    const scope = this.store.exportScope(); const location = conversationLocation(this.store.messages, hit.id);
+    if (!location) { this.toast('消息已移出加载范围，请重新查找'); return; }
+    this.navigate('chat'); this.follow = false; this.focusedMessage = location.id;
     if (this.scrollTimer >= 0) { clearTimeout(this.scrollTimer); this.scrollTimer = -1; }
-    if (hit.label === '思考') {
-      this.reasoningClosed = this.reasoningClosed.filter((id: string): boolean => id !== hit.id);
-      if (this.reasoningOpen.indexOf(hit.id) < 0) { this.reasoningOpen = this.reasoningOpen.concat([hit.id]); }
-    }
+    if ((hit.label === '思考' || hit.label.indexOf('工具') === 0) && this.reasoningOpen.indexOf(location.id) < 0) { this.reasoningOpen = this.reasoningOpen.concat([location.id]); }
     setTimeout(() => {
       if (scope !== this.store.exportScope() || this.store.pane !== 'chat') { return; }
-      const current = this.store.messages.findIndex((m: ChatMessage) => m.id === hit.id);
-      if (current >= 0) { this.scroller.scrollToIndex(current + (this.store.cursor ? 1 : 0), false, ScrollAlign.CENTER); }
+      const current = conversationLocation(this.store.messages, hit.id);
+      if (current) { this.scroller.scrollToIndex(current.index + (this.store.cursor ? 1 : 0), false, ScrollAlign.CENTER); }
     }, 120);
   }
   @State pendingFilter: number = 0;
@@ -215,8 +213,6 @@ struct Index {
   private panelScope: string = '';
   @State selectedTool: ToolItem = { id: '', name: '', status: '', input: '', output: '' };
   @State reasoningOpen: string[] = [];
-  @State reasoningClosed: string[] = [];
-  private activeReasoning: string[] = [];
   private viewSession: string = '';
   private viewContent: string = '';
   @State navigation: NavPathStack = new NavPathStack();
@@ -252,19 +248,16 @@ struct Index {
     if (['认证失败', '证书校验失败'].indexOf(this.store.status) >= 0 && this.panelVisible('attachment') && !this.draftPreview) { this.closePanel(); }
     if (!this.store.models.length || this.store.pane !== 'chat') { this.closePopups(); }
     const session = this.store.connected + '/' + this.store.sessionID;
-    if (session !== this.viewSession) { this.closePopups(); if (this.store.pane.startsWith('panel-') && this.store.pane !== 'panel-prompts' && this.panelScope !== session) { this.store.pane = 'chat'; } this.viewSession = session; this.focusedMessage = ''; this.viewContent = ''; this.sessionSearch = ''; this.reasoningOpen = []; this.reasoningClosed = []; this.activeReasoning = []; if (this.sheetKind === 'tool' || this.sheetKind === 'session' || this.sheetKind === 'attachment' || this.sheetKind === 'model' || this.sheetKind === 'agent' || this.sheetKind === 'export' || this.sheetKind === 'fork' || this.sheetKind === 'usage') { this.toolSheetOpen = false; } this.follow = true; this.quietNotice = ''; this.reminders.refreshPermission(); }
+    if (session !== this.viewSession) { this.closePopups(); if (this.store.pane.startsWith('panel-') && this.store.pane !== 'panel-prompts' && this.panelScope !== session) { this.store.pane = 'chat'; } this.viewSession = session; this.focusedMessage = ''; this.viewContent = ''; this.sessionSearch = ''; this.reasoningOpen = []; if (this.sheetKind === 'tool' || this.sheetKind === 'session' || this.sheetKind === 'attachment' || this.sheetKind === 'model' || this.sheetKind === 'agent' || this.sheetKind === 'export' || this.sheetKind === 'fork' || this.sheetKind === 'usage') { this.toolSheetOpen = false; } this.follow = true; this.quietNotice = ''; this.reminders.refreshPermission(); }
     this.syncNavigation();
-    if (this.viewMessages === this.store.messages && this.viewInteractions === this.store.interactions) { return; }
-    this.viewMessages = this.store.messages; this.viewInteractions = this.store.interactions;
-    const active = this.store.messages.filter((m: ChatMessage) => reasoningInProgress(m)).map((m: ChatMessage) => m.id);
-    const ended = this.activeReasoning.filter((id: string) => active.indexOf(id) < 0);
-    const ids = this.store.messages.map((m: ChatMessage) => m.id);
-    this.reasoningOpen = this.reasoningOpen.filter((id: string) => ended.indexOf(id) < 0 && ids.indexOf(id) >= 0);
-    this.reasoningClosed = this.reasoningClosed.filter((id: string) => active.indexOf(id) >= 0);
-    this.activeReasoning = active;
+    const display = conversationTurns(this.store.messages);
+    const content = display.map((message: ChatMessage) => messageKey(message)).join('|') + '/' + this.store.interactions.map((item: Interaction) => item.id).join('|');
+    if (this.viewContent === content && this.viewInteractions === this.store.interactions) { return; }
+    this.viewMessages = display; this.viewInteractions = this.store.interactions;
+    const ids = display.map((m: ChatMessage) => m.id);
+    this.reasoningOpen = this.reasoningOpen.filter((id: string) => ids.indexOf(id) >= 0);
     if (this.panelVisible('tool')) { const tool = this.store.messages.flatMap((m: ChatMessage) => m.tools).find((t: ToolItem) => t.id === this.selectedTool.id); if (tool) { this.selectedTool = tool; } }
-    this.messageSource.update(this.store.messages);
-    const content = this.store.messages.map((message: ChatMessage) => messageKey(message)).join('|') + '/' + this.store.interactions.map((item: Interaction) => item.id).join('|');
+    this.messageSource.update(display);
     const changed = content !== this.viewContent; this.viewContent = content;
     if (changed && this.follow && this.store.pane === 'chat' && this.scrollTimer < 0) { this.scrollTimer = setTimeout(() => { this.scrollTimer = -1; if (this.follow && this.store.pane === 'chat') { this.scroller.scrollEdge(Edge.Bottom); } }, 40); }
   }
@@ -615,12 +608,11 @@ struct Index {
   }
 
   private reasoningExpanded(message: ChatMessage): boolean {
-    return reasoningInProgress(message) ? this.reasoningClosed.indexOf(message.id) < 0 : this.reasoningOpen.indexOf(message.id) >= 0;
+    return this.reasoningOpen.indexOf(message.id) >= 0;
   }
   private toggleReasoning(message: ChatMessage): void {
     this.follow = false;
-    if (reasoningInProgress(message)) { this.reasoningClosed = this.reasoningClosed.indexOf(message.id) >= 0 ? this.reasoningClosed.filter((id: string) => id !== message.id) : this.reasoningClosed.concat(message.id); }
-    else { this.reasoningOpen = this.reasoningOpen.indexOf(message.id) >= 0 ? this.reasoningOpen.filter((id: string) => id !== message.id) : this.reasoningOpen.concat(message.id); }
+    this.reasoningOpen = this.reasoningOpen.indexOf(message.id) >= 0 ? this.reasoningOpen.filter((id: string) => id !== message.id) : this.reasoningOpen.concat(message.id);
   }
   private navigate(pane: string): void {
     this.dismissKeyboard(); this.closePopups(); this.toolSheetOpen = false; this.sidebarOpen = false;
@@ -640,8 +632,8 @@ struct Index {
   private async pickSession(session: SessionItem): Promise<void> { this.dismissKeyboard(); this.closePopups(); this.sidebarOpen = false; this.follow = true; await this.store.openSession(session); }
   @Builder
   messageCard(message: ChatMessage) {
-    ConversationMessage({ message: message, bookmarked: this.store.isBookmarked(message.id), bookmarkEnabled: this.store.bookmarksReady && !this.store.bookmarksBusy && !this.store.bookmarkSaving && (message.role === 'user' || ['completed', 'failed'].indexOf(message.state) >= 0) && (!!message.text.trim() || !!message.files?.length), onBookmark: (): void => { this.favoriteMessage(message); }, thinking: reasoningInProgress(message), reasoningExpanded: this.reasoningExpanded(message),
-      onFork: (edit: boolean): void => { this.openFork(message, edit); }, onToggleReasoning: (): void => { this.toggleReasoning(message); },
+    ConversationMessage({ message: message, thinking: reasoningInProgress(message), reasoningExpanded: this.reasoningExpanded(message),
+      onToggleReasoning: (): void => { this.toggleReasoning(message); },
       onTool: (tool: ToolItem): void => { this.follow = false; this.selectedTool = tool; this.openSheet('tool'); },
       onAttachment: (item: Attachment): void => { this.openAttachment(item); }, onOpenLink: (url: string): void => { this.openLink(url); }, onCopy: (text: string): void => { this.copy(text); } })
   }
@@ -1187,6 +1179,12 @@ struct Index {
         .backgroundColor(C.btn).fontColor(C.btn_text)
         .enabled(!this.store.sessionMutationBusy && !this.store.sessionPreferenceBusy && !!this.sessionName.trim())
         .onClick(() => { this.store.renameSession(this.selectedSession.id, this.sessionName).then((saved: boolean) => { if (saved) { this.toolSheetOpen = false; } }); })
+      Button('删除会话', { type: ButtonType.Normal }).id('session-delete')
+        .width('100%').height(36).fontSize(16).fontWeight(FontWeight.Medium).borderRadius(8)
+        .backgroundColor(Color.Transparent).fontColor(C.danger)
+        .border({ width: 1, color: C.danger })
+        .enabled(!this.store.busy && !this.store.sessionMutationBusy && !this.store.sessionPreferenceBusy)
+        .onClick(() => { this.confirmDeleteSession(this.selectedSession); })
       Text('本机列表设置').id('session-local-scope').fontSize(14).fontColor(C.secondary).width('100%')
       Button(this.store.isPinned(this.selectedSession.id) ? '取消置顶' : '置顶会话', { type: ButtonType.Normal }).id('session-pin')
         .width('100%').height(32).fontSize(15).borderRadius(8).backgroundColor(Color.Transparent).fontColor(C.text)
@@ -1469,7 +1467,7 @@ struct Index {
         .onNavBarStateChange((visible: boolean) => { if (visible && !this.navigation.getAllPathName().length && this.store.pane !== 'chat') { this.store.pane = 'chat'; } })
         .backgroundColor(C.page).height('100%').width('100%')
         // Navigation custom titles recreate their subtree during polling; retain this anchor in the page.
-        if (this.store.pane === 'chat' && this.store.models.length && (!this.sidebarOpen || this.wide)) {
+        if (this.store.pane === 'chat' && (this.store.models.length || !!this.store.modelID) && (!this.sidebarOpen || this.wide)) {
           Row() {
             ModelMenuHost({ open: $modelPopupOpen, label: this.modelLabel(), current: this.store.modelID, variant: this.store.modelVariant,
               models: this.store.models, preferences: this.store.modelPreferences, error: this.store.error,

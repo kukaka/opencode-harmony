@@ -88,6 +88,11 @@ try{
   await cache.save(config(),'/repo','same',snapshot('a'));await cache.save(config('other'),'/repo','same',snapshot('b'));
   await cache.removeServer(config());assert.equal(await cache.load(config(),'/repo','same'),undefined);assert.equal((await cache.load(config('other'),'/repo','same')).messages[0].id,'b');
  });
+ await test('removing one session clears its transcript and draft but keeps sibling sessions',async()=>{
+  const cache=new exports.TranscriptCache();await cache.init({id:'remove-session'});
+  await cache.save(config(),'/repo','gone',snapshot('gone'));await cache.save(config(),'/repo','keep',snapshot('keep'));await cache.saveDraft(config(),'/repo','gone','draft');
+  await cache.remove(config(),'/repo','gone');assert.equal(await cache.load(config(),'/repo','gone'),undefined);assert.equal(await cache.loadDraft(config(),'/repo','gone'),'');assert.equal((await cache.load(config(),'/repo','keep')).messages[0].id,'keep');
+ });
  await test('previously opened thin-history attachment survives restart and offline restore',async()=>{
   const cache=new exports.TranscriptCache();await cache.init({id:'thin-restart'});
   const data=Buffer.from('lazy-file-offline').toString('base64'),hash=createHash('sha256').update(data).digest('hex');

@@ -318,6 +318,30 @@ await test('new conversations immediately appear once in sidebar history',async(
  await store.createSession();assert.equal(store.sessions.length,1);assert.equal(store.sessions[0].title,'New');
 });
 
+await test('a failed new conversation retries with the same id instead of creating another empty session',async()=>{
+ const store=new AppStore();store.connected='saved';store.directory='/repo';const ids=[];let fail=true;
+ store.api={request:async(_path,_method,body)=>{ids.push(body.id);if(fail){fail=false;throw new Error('lost response');}return{data:{id:body.id,title:'新的开发会话'}};}};
+ store.openSession=async s=>{store.sessionID=s.id;};
+ await store.createSession();assert.equal(store.sessions.length,0);assert.equal(await store.createSession(),undefined);
+ assert.equal(ids.length,2);assert.equal(ids[0],ids[1]);assert.equal(store.sessions.length,1);assert.equal(store.sessions[0].id,ids[0]);assert.equal(store.pendingCreateID,'');
+});
+await test('a new conversation inherits the model currently shown instead of the server default',async()=>{
+ const store=new AppStore();store.connected='saved';store.directory='/repo';store.modelID='p/current';store.modelVariant='high';
+ store.models=[{id:'p/current',label:'Current'}];store.servers=[{id:'saved',preferredModel:''}];
+ const chosen=[];store.chooseModel=async(id,variant)=>{chosen.push([id,variant]);return true;};
+ store.api={request:async(_path,_method,body)=>({data:{id:body.id,title:'T'}})};store.openSession=async s=>{store.sessionID=s.id;store.generation++;};
+ await store.createSession();assert.deepEqual(chosen,[['p/current','high']]);assert.equal(store.servers[0].preferredModel,'p/current');
+});
+await test('deleting a session clears the current chat and local flags only after the server confirms',async()=>{
+ const session=(id)=>({id,title:id,directory:'/repo',status:'idle',model:''});
+ const store=new AppStore();store.connected='one';store.directory='/repo';store.sessionID='ses_a';store.sessionTitle='A';
+ store.sessions=[session('ses_a'),session('ses_b')];store.pendingItems=[{id:'p',sessionID:'ses_a',directory:'/repo',kind:'permission',title:'P',sessionTitle:'',stale:false}];store.runningSessions=['ses_a'];
+ let deleted='';store.api={config:{id:'one',url:'https://example.com',username:'opencode'},deleteSession:async id=>{deleted=id;}};
+ assert.equal(await store.deleteSession('ses_a'),true);assert.equal(deleted,'ses_a');assert.equal(store.sessionID,'');assert.equal(store.sessionTitle,'');
+ assert.deepEqual(store.sessions.map(s=>s.id),['ses_b']);assert.equal(store.pendingItems.length,0);assert.equal(store.runningSessions.length,0);assert.equal(store.pane,'projects');
+ store.api={deleteSession:async()=>{throw new Error('server 404');}};store.sessionID='ses_b';store.sessions=[session('ses_b')];
+ assert.equal(await store.deleteSession('ses_b'),false);assert.equal(store.sessionID,'ses_b');assert.equal(store.sessions.length,1);assert.match(store.error,/404/);
+});
 await test('timeline merges steering prompts using server idle boundaries and protects a partial first turn',async()=>{
  const api=new protocol.Protocol({url:'https://example.com',username:'opencode'},'');
  const entries=api.parseTimeline({data:[{id:'idle2',type:'idle',outcome:'succeeded'},{id:'u3',type:'user',text:'Next'},{id:'idle1',type:'idle',outcome:'failed'},{id:'u2',type:'user',text:'Steer'},{id:'u1',type:'user',text:'Start'}]});
@@ -361,6 +385,7 @@ await test('session protocol encodes paging/search and literal PATCH with title-
  const first=await api.sessionPage('/repo space','','a&b');assert.equal(first.cursor,'next page');assert.equal(first.sessions[0].archived,true);assert.match(calls[0].path,/search=a%26b/);assert.match(calls[0].path,/directory=%2Frepo%20space/);
  await api.sessionPage('/repo','next page','ignored');assert.match(calls[1].path,/cursor=next%20page/);assert.ok(!calls[1].path.includes('search='));
  await api.renameSession('a/b','New');assert.equal(calls[2].path,'/api/session/a%2Fb');assert.equal(calls[2].method,'PATCH');assert.equal(JSON.stringify(calls[2].body),'{'+'"title":"New"}');
+ await api.deleteSession('a/b');assert.equal(calls[3].path,'/api/session/a%2Fb');assert.equal(calls[3].method,'DELETE');
 });
 await test('global pending protocol uses location-scoped V2 form and permission routes',async()=>{
  const api=new protocol.Protocol({url:'https://example.com',username:'u'},'');const paths=[];api.request=async path=>{paths.push(path);return{data:[{id:'p',sessionID:'s',action:'edit'}]};};
@@ -607,6 +632,15 @@ await test('reasoning variants use the exact V2 model reference and default omit
  const{store,posts,saved}=modelControlStore();assert.equal(await store.chooseModel('p/base','high'),true);assert.deepEqual(JSON.parse(JSON.stringify(posts[0])),{model:{id:'base',providerID:'p',variant:'high'}});assert.equal(store.modelVariant,'high');assert.equal(saved[0].server,'model-server');
  assert.equal(await store.chooseModel('p/base',''),true);assert.ok(!('variant' in posts[1].model));assert.equal(store.modelVariant,'');assert.equal(store.modelPreferences.recent.join(','),'p/base');
 });
+await test('server default thinking alias is accepted as no variant instead of failing confirmation',async()=>{
+ const store=new AppStore();store.connected='model-server';store.sessionID='model-session';store.directory='/repo';store.active=false;
+ store.models=[{id:'p/base',label:'Base',variants:['low','high']},{id:'p/other',label:'Other',variants:[]}];
+ store.modelID='p/other';store.modelPreferences={enabled:['p/base','p/other'],favorites:[],recent:[]};
+ const posts=[];store.storage={saveServers:async()=>{},saveModelPreferences:async()=>{}};
+ store.api={request:async(path,method,body)=>{if(method==='POST'){posts.push(body);return{};}return{data:{model:{id:'base',providerID:'p',variant:'default'}}};}};
+ assert.equal(await store.chooseModel('p/base',''),true);assert.equal(posts.length,1);assert.ok(!('variant' in posts[0].model));assert.equal(store.modelVariant,'');assert.equal(store.error,'');
+ assert.equal(await store.chooseModel('p/base','default'),true);assert.equal(store.modelVariant,'');assert.equal(store.error,'');
+});
 await test('unknown or disabled model/variant selections never post or update recent history',async()=>{
  const{store,posts}=modelControlStore();await store.chooseModel('p/base','invented');await store.chooseModel('p/off');await store.chooseModel('missing/model');assert.equal(posts.length,0);assert.equal(store.modelPreferences.recent.length,0);
  store.modelPreferences.enabled=[];await store.chooseModel('p/other');assert.equal(posts.length,0);assert.match(store.error,/启用/);
@@ -626,6 +660,7 @@ await test('model preferences apply only after a successful flush and retain the
 await test('V2 model and session parsing retain variants and server availability without inventing reasoning levels',async()=>{
  const api=new protocol.Protocol({id:'test',name:'Test',url:'http://127.0.0.1:4210',username:'opencode',allowHttp:true},'');api.request=async()=>({data:[{providerID:'p',modelID:'one',name:'One',enabled:false,variants:[{id:'high'},{id:'custom-overlay'},{id:'high'},{}]}]});
  const models=await api.models('/repo');assert.equal(models[0].available,false);assert.equal(models[0].variants.join(','),'high,custom-overlay');assert.equal(api.parseSession({id:'s',model:{id:'one',providerID:'p',variant:'high'}}).variant,'high');
+ assert.equal(api.parseSession({id:'s',model:{id:'one',providerID:'p',variant:'default'}}).variant,'');
 });
 await test('authoritative model sync resolves uncertainty and clears its stale warning without replaying a write',async()=>{
  const{store}=modelControlStore();store.api.request=async()=>{throw new Error('lost acknowledgement');};await store.chooseModel('p/base','high');assert.equal(store.modelUncertain,true);

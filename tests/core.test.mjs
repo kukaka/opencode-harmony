@@ -180,4 +180,25 @@ test('history attachment budget releases older payloads while retaining names an
  const base={role:'user',text:'',reasoning:'',parts:[],tools:[],state:'completed'},messages=Array.from({length:20},(_,i)=>({...base,id:'m'+i,files:[{id:'f'+i,name:'pic'+i,mime:'image/png',size:3,data:'YWFh'}]}));
  const bounded=core.boundMessageAttachments(messages,9);assert.equal(bounded[0].files[0].data,'');assert.equal(bounded[0].files[0].name,'pic0');assert.equal(bounded.at(-1).files[0].data,'YWFh');assert.equal(bounded.filter(m=>m.files[0].data).length,3);assert.equal(core.boundMessageAttachments(bounded,9),bounded);
 });
+test('activity summary counts commands, thoughts and reads like the TUI',()=>{
+ const parts=Array.from({length:8},(_,i)=>({ordinal:i,type:'reasoning',text:'thought'}));
+ const tools=[...Array.from({length:6},(_,i)=>({id:'b'+i,name:'bash',status:'completed',input:'{"command":"ls"}',output:''})),
+   ...Array.from({length:4},(_,i)=>({id:'r'+i,name:'read',status:'completed',input:'{"filePath":"a"}',output:''}))];
+ const message={id:'m',role:'assistant',text:'answer',reasoning:'thought',parts,tools,state:'completed'};
+ assert.equal(core.activitySummary(message),'6 commands, 8 thoughts, 4 reads');assert.equal(core.hasActivity(message),true);
+ const plain={id:'p',role:'assistant',text:'answer',reasoning:'',parts:[],tools:[],state:'completed'};
+ assert.equal(core.hasActivity(plain),false);assert.equal(core.activitySummary({...plain,reasoning:'fallback'}),'1 thought');
+ assert.equal(core.activitySummary({...plain,tools:[{id:'e',name:'write',status:'completed',input:'',output:''}]}),'1 edit');
+ assert.equal(core.activitySummary({...plain,tools:[{id:'x',name:'custom',status:'completed',input:'',output:''}]}),'1 tool');
+});
+test('consecutive assistant steps merge into one TUI-style activity card',()=>{
+ const base={role:'assistant',text:'',reasoning:'',parts:[],tools:[],state:'completed'};
+ const user={...base,id:'u',role:'user',text:'go'};
+ const a1={...base,id:'a1',reasoning:'t1',parts:[{ordinal:0,type:'reasoning',text:'t1',ended:true}],tools:[{id:'b1',name:'bash',status:'completed',input:'',output:''}]};
+ const a2={...base,id:'a2',text:'final',reasoning:'t2',parts:[{ordinal:0,type:'reasoning',text:'t2',ended:true}],tools:[{id:'r1',name:'read',status:'completed',input:'',output:''}]};
+ const display=core.conversationTurns([user,a1,a2]);assert.equal(display.length,2);assert.equal(display[1].id,'a2');assert.equal(display[1].text,'final');
+ assert.equal(display[1].tools.length,2);assert.equal(display[1].parts.length,2);assert.equal(core.activitySummary(display[1]),'1 command, 2 thoughts, 1 read');
+ assert.deepEqual(core.conversationLocation([user,a1,a2],'a1'),{id:'a2',index:1});assert.deepEqual(core.conversationLocation([user,a1,a2],'u'),{id:'u',index:0});
+ assert.equal(core.conversationLocation([user,a1,a2],'missing'),undefined);
+});
 console.log(count + ' core tests passed.');

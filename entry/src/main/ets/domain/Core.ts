@@ -63,6 +63,7 @@ export interface TranscriptCachePort {
   save(config: ServerConfig, directory: string, id: string, snapshot: TranscriptSnapshot): Promise<void>;
   file(config: ServerConfig, hash: string): Promise<string>;
   saveFile(config: ServerConfig, hash: string, data: string): Promise<void>;
+  remove(config: ServerConfig, directory: string, id: string): Promise<void>;
   removeServer(config: ServerConfig): Promise<void>;
   size(): Promise<number>;
   clear(): Promise<void>;
@@ -72,6 +73,7 @@ export class EmptyTranscriptCache implements TranscriptCachePort {
   async save(config: ServerConfig, directory: string, id: string, snapshot: TranscriptSnapshot): Promise<void> {}
   async file(config: ServerConfig, hash: string): Promise<string> { return ''; }
   async saveFile(config: ServerConfig, hash: string, data: string): Promise<void> {}
+  async remove(config: ServerConfig, directory: string, id: string): Promise<void> {}
   async removeServer(config: ServerConfig): Promise<void> {}
   async size(): Promise<number> { return 0; }
   async clear(): Promise<void> {}
@@ -388,6 +390,89 @@ export function toolSummary(tool: ToolItem): string {
   } catch (_) { return tool.input.replace(/\s+/g, ' ').slice(0, 100); }
 }
 
+export interface ActivityCount { commands: number; thoughts: number; reads: number; edits: number; searches: number; tasks: number; tools: number; }
+export function activityCounts(message: ChatMessage): ActivityCount {
+  const counts: ActivityCount = { commands: 0, thoughts: 0, reads: 0, edits: 0, searches: 0, tasks: 0, tools: 0 };
+  message.parts.forEach((part: TextPart) => { if (part.type === 'reasoning') { counts.thoughts++; } });
+  if (!counts.thoughts && message.reasoning.trim()) { counts.thoughts = 1; }
+  message.tools.forEach((tool: ToolItem) => {
+    const name = tool.name.toLowerCase();
+    if (['bash', 'shell', 'execute', 'command', 'terminal'].indexOf(name) >= 0) { counts.commands++; }
+    else if (['read', 'read_file', 'view', 'cat'].indexOf(name) >= 0) { counts.reads++; }
+    else if (['edit', 'edit_file', 'write', 'patch', 'apply_patch', 'multiedit', 'replace'].indexOf(name) >= 0) { counts.edits++; }
+    else if (['glob', 'grep', 'search', 'find', 'list', 'ripgrep', 'websearch', 'webfetch', 'fetch'].indexOf(name) >= 0) { counts.searches++; }
+    else if (['task', 'subtask', 'agent'].indexOf(name) >= 0) { counts.tasks++; }
+    else { counts.tools++; }
+  });
+  return counts;
+}
+export function hasActivity(message: ChatMessage): boolean {
+  const counts = activityCounts(message);
+  return counts.commands + counts.thoughts + counts.reads + counts.edits + counts.searches + counts.tasks + counts.tools > 0;
+}
+function activityLabel(count: number, singular: string, plural: string): string {
+  return count + ' ' + (count === 1 ? singular : plural);
+}
+export function activitySummary(message: ChatMessage): string {
+  const counts = activityCounts(message); const parts: string[] = [];
+  if (counts.commands) { parts.push(activityLabel(counts.commands, 'command', 'commands')); }
+  if (counts.thoughts) { parts.push(activityLabel(counts.thoughts, 'thought', 'thoughts')); }
+  if (counts.reads) { parts.push(activityLabel(counts.reads, 'read', 'reads')); }
+  if (counts.edits) { parts.push(activityLabel(counts.edits, 'edit', 'edits')); }
+  if (counts.searches) { parts.push(activityLabel(counts.searches, 'search', 'searches')); }
+  if (counts.tasks) { parts.push(activityLabel(counts.tasks, 'task', 'tasks')); }
+  if (counts.tools) { parts.push(activityLabel(counts.tools, 'tool', 'tools')); }
+  return parts.join(', ');
+}
+export function mergeAssistantMessages(group: ChatMessage[]): ChatMessage {
+  if (group.length === 1) { return group[0]; }
+  const last = group[group.length - 1];
+  const parts: TextPart[] = []; const tools: ToolItem[] = []; const files: Attachment[] = [];
+  let text = ''; let reasoning = ''; let ordinal = 0;
+  group.forEach((message: ChatMessage) => {
+    let counted = false;
+    message.parts.forEach((part: TextPart) => {
+      if (part.type === 'reasoning') { parts.push({ ordinal: ordinal++, type: 'reasoning', text: part.text, ended: part.ended }); counted = true; }
+    });
+    if (!counted && message.reasoning.trim()) { parts.push({ ordinal: ordinal++, type: 'reasoning', text: message.reasoning, ended: true }); }
+    if (message.reasoning) { reasoning = reasoning ? reasoning + '\n\n' + message.reasoning : message.reasoning; }
+    message.tools.forEach((tool: ToolItem) => { tools.push(tool); });
+    (message.files || []).forEach((file: Attachment) => { files.push(file); });
+    if (message.text) { text = text ? text + '\n\n' + message.text : message.text; }
+  });
+  return { id: last.id, role: 'assistant', text: text, reasoning: reasoning, parts: parts, tools: tools, state: last.state,
+    files: files.length ? files : undefined };
+}
+export function conversationTurns(messages: ChatMessage[]): ChatMessage[] {
+  const output: ChatMessage[] = []; let group: ChatMessage[] = [];
+  const flush = (): void => { if (group.length) { output.push(mergeAssistantMessages(group)); group = []; } };
+  messages.forEach((message: ChatMessage) => {
+    if (message.role === 'assistant') { group.push(message); }
+    else { flush(); output.push(message); }
+  });
+  flush();
+  return output;
+}
+export interface ConversationLocation { id: string; index: number; }
+export function conversationLocation(messages: ChatMessage[], messageID: string): ConversationLocation | undefined {
+  let index = 0; let group: ChatMessage[] = [];
+  const found = (): ConversationLocation | undefined => {
+    if (group.length && group.some((message: ChatMessage) => message.id === messageID)) {
+      return { id: group[group.length - 1].id, index: index };
+    }
+    return undefined;
+  };
+  for (let i = 0; i < messages.length; i++) {
+    const message = messages[i];
+    if (message.role === 'assistant') { group.push(message); continue; }
+    const hit = found(); if (hit) { return hit; }
+    if (group.length) { index++; group = []; }
+    if (message.id === messageID) { return { id: message.id, index: index }; }
+    index++;
+  }
+  return found();
+}
+
 export function messageKey(message: ChatMessage): string {
   const text = message.text + '\u0000' + message.reasoning + '\u0000' + JSON.stringify(message.tools) + JSON.stringify((message.files || []).map((f: Attachment) => [f.id, f.name, f.mime, f.data.length, f.fingerprint || '', f.error || ''])) + message.parts.map((p: TextPart) => String(p.ended)).join(',');
   let hash = 2166136261;
@@ -434,6 +519,9 @@ export class ConversationMemory {
   }
   read(server: string, directory: string, session: string): ConversationDraft {
     return this.drafts.get(this.key(server, directory, session)) || { text: '' };
+  }
+  remove(server: string, directory: string, session: string): void {
+    this.drafts.delete(this.key(server, directory, session));
   }
   clearServer(server: string): void {
     const prefix = JSON.stringify([server]).slice(0, -1) + ',';

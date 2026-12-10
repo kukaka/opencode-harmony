@@ -168,7 +168,7 @@ export class Protocol {
     const s = object(value); const location = object(s['location']); const model = object(s['model']);
     return { id: string(s['id']), title: string(s['title'], '未命名会话'), directory: string(location['directory'], directory),
       status: 'idle', model: model['id'] ? string(model['providerID']) + '/' + string(model['id']) : '',
-      variant: string(model['variant']), agent: string(s['agent']), parentID: string(object(s['fork'])['sessionID'], string(s['parentID'])), forkType: string(object(object(s['fork'])['boundary'])['type']), forkBefore: string(object(object(s['fork'])['boundary'])['messageID']), updated: Number(object(s['time'])['updated']) || 0, archived: !!object(s['time'])['archived'] };
+      variant: string(model['variant']) === 'default' ? '' : string(model['variant']), agent: string(s['agent']), parentID: string(object(s['fork'])['sessionID'], string(s['parentID'])), forkType: string(object(object(s['fork'])['boundary'])['type']), forkBefore: string(object(object(s['fork'])['boundary'])['messageID']), updated: Number(object(s['time'])['updated']) || 0, archived: !!object(s['time'])['archived'] };
   }
   async session(id: string): Promise<SessionItem> {
     const session = this.parseSession(object(await this.request('/api/session/' + encodeURIComponent(id)))['data']);
@@ -185,6 +185,9 @@ export class Protocol {
   async sessions(directory: string): Promise<SessionItem[]> { return (await this.sessionPage(directory)).sessions; }
   async renameSession(id: string, title: string): Promise<void> {
     await this.request('/api/session/' + encodeURIComponent(id), 'PATCH' as http.RequestMethod, { title: title } as RenameSessionRequest);
+  }
+  async deleteSession(id: string): Promise<void> {
+    await this.request('/api/session/' + encodeURIComponent(id), http.RequestMethod.DELETE);
   }
   async pending(directory: string, kind: string): Promise<PendingItem[]> {
     const response = await this.request((kind === 'form' ? '/api/form?' : '/api/permission/request?') + this.scope(directory));
