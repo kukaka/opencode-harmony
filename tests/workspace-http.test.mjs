@@ -66,6 +66,7 @@ load('entry/src/main/ets/domain/Connections.ts', '../domain/Connections');
 load('entry/src/main/ets/domain/SessionUsage.ts', '../domain/SessionUsage');load('entry/src/main/ets/data/DedicatedTrust.ets','./DedicatedTrust');
 load('entry/src/main/ets/domain/Agents.ts', '../domain/Agents');
 load('entry/src/main/ets/domain/TranscriptExport.ts', '../domain/TranscriptExport');
+load('entry/src/main/ets/domain/SessionTitles.ts', '../domain/SessionTitles');
 const {Protocol}=load('entry/src/main/ets/data/Protocol.ets','../data/Protocol');load('entry/src/main/ets/presentation/ProviderStore.ets','./ProviderStore');
 load('entry/src/main/ets/domain/Notifications.ts','../domain/Notifications');
 const {AppStore}=load('entry/src/main/ets/presentation/AppStore.ets','store');const api=new Protocol({url,username:'u',allowHttp:true},'test-only');

@@ -96,7 +96,7 @@ export interface Interaction {
 }
 export interface ServerConfig { id: string; name: string; url: string; username: string; allowHttp: boolean; useDedicatedTrust?: boolean; preferredModel?: string; }
 export interface ProjectItem { id: string; name: string; directory: string; }
-export interface SessionItem { variant?: string; parentID?: string; forkType?: string; forkBefore?: string; agent?: string; id: string; title: string; directory: string; status: string; model: string; updated?: number; archived?: boolean; }
+export interface SessionItem { variant?: string; parentID?: string; forkType?: string; forkBefore?: string; agent?: string; id: string; title: string; rawTitle?: string; directory: string; status: string; model: string; updated?: number; archived?: boolean; }
 export interface ModelItem { variants?: string[]; available?: boolean; id: string; label: string; input?: string[]; contextLimit?: number; }
 export interface FileItem { name: string; path: string; directory: boolean; }
 export interface DiffItem { path: string; patch: string; }

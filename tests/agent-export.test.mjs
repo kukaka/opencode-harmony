@@ -46,6 +46,7 @@ load('entry/src/main/ets/domain/SessionUsage.ts', '../domain/SessionUsage');
 const trust = load('entry/src/main/ets/data/DedicatedTrust.ets', './DedicatedTrust');
 const agentsDomain=load('entry/src/main/ets/domain/Agents.ts', '../domain/Agents');
 const exportsDomain=load('entry/src/main/ets/domain/TranscriptExport.ts', '../domain/TranscriptExport');
+load('entry/src/main/ets/domain/SessionTitles.ts', '../domain/SessionTitles');
 const protocol = load('entry/src/main/ets/data/Protocol.ets', '../data/Protocol');
 const { ProviderStore } = load('entry/src/main/ets/presentation/ProviderStore.ets', './ProviderStore');
 load('entry/src/main/ets/domain/Notifications.ts', '../domain/Notifications');

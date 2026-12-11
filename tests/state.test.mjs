@@ -46,6 +46,7 @@ load('entry/src/main/ets/domain/SessionUsage.ts', '../domain/SessionUsage');
 const trust = load('entry/src/main/ets/data/DedicatedTrust.ets', './DedicatedTrust');
 const agentsDomain=load('entry/src/main/ets/domain/Agents.ts', '../domain/Agents');
 const exportsDomain=load('entry/src/main/ets/domain/TranscriptExport.ts', '../domain/TranscriptExport');
+const sessionTitles=load('entry/src/main/ets/domain/SessionTitles.ts', '../domain/SessionTitles');
 const protocol = load('entry/src/main/ets/data/Protocol.ets', '../data/Protocol');
 const { ProviderStore } = load('entry/src/main/ets/presentation/ProviderStore.ets', './ProviderStore');
 const notificationsDomain = load('entry/src/main/ets/domain/Notifications.ts', '../domain/Notifications');
@@ -318,6 +319,34 @@ await test('new conversations immediately appear once in sidebar history',async(
  await store.createSession();assert.equal(store.sessions.length,1);assert.equal(store.sessions[0].title,'New');
 });
 
+await test('new conversations leave the title unset so OpenCode can generate a real one',async()=>{
+ const store=new AppStore();store.connected='saved';store.directory='/repo';let body;
+ store.api={request:async(_path,_method,value)=>{body=value;return{data:{id:value.id,title:'New session - 2026-12-10T00:00:00.000Z'}};}};store.openSession=async()=>{};
+ await store.createSession();assert.equal(Object.prototype.hasOwnProperty.call(body,'title'),false);assert.equal(store.sessions[0].title,'新的开发会话');
+});
+await test('timestamped OpenCode fallback titles stay friendly while custom titles are preserved',async()=>{
+ const api=new protocol.Protocol({url:'https://example.com'},'');const stamp='2026-12-10T00:00:00.000Z';
+ assert.equal(api.parseSession({id:'root',title:'New session - '+stamp}).title,'新的开发会话');
+ assert.equal(api.parseSession({id:'child',parentID:'root',title:'Child session - '+stamp}).title,'子会话');
+ assert.equal(api.parseSession({id:'custom',title:'修复登录'}).title,'修复登录');
+ assert.equal(api.parseSession({id:'missing'}).title,'新的开发会话');
+ assert.equal(sessionTitles.needsGeneratedTitle('新的开发会话'),true);
+ assert.equal(sessionTitles.needsGeneratedTitle('New session - '+stamp),true);
+ assert.equal(sessionTitles.needsGeneratedTitle('修复登录'),false);
+});
+await test('legacy default titles are regenerated once when an existing conversation opens',async()=>{
+ const store=new AppStore();store.connected='saved';store.directory='/repo';store.active=false;
+ const calls=[];store.api={generateTitle:async id=>{calls.push(id);}};
+ store.sync=async()=>{store.messages=[message('m','hello')];};
+ store.openStream=()=>{};store.queueWorkspace=()=>{};store.savePosition=()=>{};store.restoreTranscript=async()=>{};store.restoreTextDraft=async()=>{};
+ const session={id:'ses_old',title:'新的开发会话',directory:'/repo',status:'idle',model:''};
+ await store.openSession(session);await store.openSession(session);
+ assert.deepEqual(calls,['ses_old']);
+ await store.openSession({...session,id:'ses_custom',title:'保留的自定义标题'});
+ assert.deepEqual(calls,['ses_old']);
+ await store.openSession({...session,id:'ses_new_postfix',title:'新的开发会话',rawTitle:'New session - 2026-12-10T00:00:00.000Z'});
+ assert.deepEqual(calls,['ses_old']);
+});
 await test('a failed new conversation retries with the same id instead of creating another empty session',async()=>{
  const store=new AppStore();store.connected='saved';store.directory='/repo';const ids=[];let fail=true;
  store.api={request:async(_path,_method,body)=>{ids.push(body.id);if(fail){fail=false;throw new Error('lost response');}return{data:{id:body.id,title:'新的开发会话'}};}};

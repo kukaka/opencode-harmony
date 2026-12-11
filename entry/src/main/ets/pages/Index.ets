@@ -11,6 +11,8 @@ import { ForkPanel } from '../components/ForkPanel';
 import { UsagePanel } from '../components/UsagePanel';
 import { AgentItem } from '../domain/Agents';
 import { AgentPicker } from '../components/AgentPicker';
+import { SkillItem, SkillMention, closedSkillMention, parseSkillMention, insertSkillMention } from '../domain/Skills';
+import { SkillMentionPanel } from '../components/SkillMentionPanel';
 import { ExportPanel } from '../components/ExportPanel';
 import { TranscriptCache } from '../data/TranscriptCache';
 import { DocumentSaver } from '../data/DocumentSaver';
@@ -63,6 +65,22 @@ struct Index {
   private async selectAgent(id: string): Promise<void> {
     const scope = this.store.connected + '/' + this.store.sessionID;
     if (await this.store.chooseAgent(id) && scope === this.store.connected + '/' + this.store.sessionID && this.panelVisible('agent')) { this.closePanel(); }
+  }
+  private agentLabel(): string {
+    return this.store.agents.find((a: AgentItem) => a.id === this.store.agentID)?.name || this.store.agentID || '默认 Agent';
+  }
+  private refreshSkillMention(text: string, caret: number): void {
+    if (!this.store.sessionID || this.store.pendingSend) { this.mention = closedSkillMention(); return; }
+    const found = parseSkillMention(text, caret);
+    this.mention = found ? found : closedSkillMention();
+    if (found && !this.store.skillsLoaded && !this.store.skillLoading) { this.store.loadSkills(); }
+  }
+  private chooseSkill(skill: SkillItem): void {
+    if (this.mention.start < 0) { return; }
+    const result = insertSkillMention(this.store.draft, this.mention, skill.id);
+    this.mention = closedSkillMention(); this.caret = result.caret;
+    if (result.text !== this.store.draft) { this.store.updateDraft(result.text); }
+    setTimeout(() => { this.inputController.caretPosition(this.caret); }, 60);
   }
   private async exportConversation(format: string, tools: boolean): Promise<void> {
     if (this.savingExport) { return; } this.exportNotice = '';
@@ -189,6 +207,9 @@ struct Index {
   @State bookmarkDetailID: string = '';
   private attachmentEpoch: number = 0;
   @State draftPreview: boolean = false;
+  @State mention: SkillMention = closedSkillMention();
+  private caret: number = 0;
+  private inputController: TextAreaController = new TextAreaController();
   private locateMessage(hit: ConversationHit): void {
     const scope = this.store.exportScope(); const location = conversationLocation(this.store.messages, hit.id);
     if (!location) { this.toast('消息已移出加载范围，请重新查找'); return; }
@@ -205,7 +226,9 @@ struct Index {
   @State selectedSession: SessionItem = { id: '', title: '', directory: '', status: '', model: '' };
   @State sessionName: string = '';
   private viewMessages: ChatMessage[] = [];
-  private viewInteractions: Interaction[] = [];
+  private viewMessageSource: ChatMessage[] = [];
+  private viewInteractionIDs: string = '';
+  private messageKeyCache: Map<ChatMessage, string> = new Map<ChatMessage, string>();
   private scrollTimer: number = -1;
   @State @Watch('conversationVisibilityChanged') toolSheetOpen: boolean = false;
   @State sheetKind: string = 'tool';
@@ -239,6 +262,25 @@ struct Index {
   aboutToDisappear(): void { if (this.scrollTimer >= 0) { clearTimeout(this.scrollTimer); this.scrollTimer = -1; } this.store.setActive(false); }
   private closePopups(): void { this.modelPopupOpen = false; this.workspacePopupOpen = false; this.attachmentPopupOpen = false; }
   onBackPress(): boolean { if (this.attachmentPopupOpen) { this.attachmentPopupOpen = false; return true; } if (this.workspacePopupOpen) { this.workspacePopupOpen = false; return true; } if (this.modelPopupOpen) { this.closePopups(); return true; } if (this.toolSheetOpen) { this.closePanel(); return true; } if (this.sidebarOpen) { this.dismissKeyboard(); this.sidebarOpen = false; return true; } return false; }
+  // Re-key only messages whose object identity changed. Streaming replaces one
+  // message at a time, so unchanged history is never re-hashed on each delta.
+  private transcriptSignature(messages: ChatMessage[]): string {
+    const parts: string[] = []; let group: string[] = [];
+    const flush = (): void => { if (group.length) { parts.push(group.join('~')); group = []; } };
+    messages.forEach((message: ChatMessage) => {
+      let key = this.messageKeyCache.get(message);
+      if (key === undefined) { key = messageKey(message); this.messageKeyCache.set(message, key); }
+      if (message.role === 'assistant') { group.push(key); }
+      else { flush(); parts.push(key); }
+    });
+    flush();
+    if (this.messageKeyCache.size > 1200) {
+      const next = new Map<ChatMessage, string>();
+      messages.forEach((message: ChatMessage) => { const key = this.messageKeyCache.get(message); if (key !== undefined) { next.set(message, key); } });
+      this.messageKeyCache = next;
+    }
+    return parts.join('|');
+  }
   private storeChanged(): void {
     if (this.store.reminderQuietSeq !== this.quietSeq) {
       this.quietSeq = this.store.reminderQuietSeq;
@@ -248,18 +290,32 @@ struct Index {
     if (['认证失败', '证书校验失败'].indexOf(this.store.status) >= 0 && this.panelVisible('attachment') && !this.draftPreview) { this.closePanel(); }
     if (!this.store.models.length || this.store.pane !== 'chat') { this.closePopups(); }
     const session = this.store.connected + '/' + this.store.sessionID;
-    if (session !== this.viewSession) { this.closePopups(); if (this.store.pane.startsWith('panel-') && this.store.pane !== 'panel-prompts' && this.panelScope !== session) { this.store.pane = 'chat'; } this.viewSession = session; this.focusedMessage = ''; this.viewContent = ''; this.sessionSearch = ''; this.reasoningOpen = []; if (this.sheetKind === 'tool' || this.sheetKind === 'session' || this.sheetKind === 'attachment' || this.sheetKind === 'model' || this.sheetKind === 'agent' || this.sheetKind === 'export' || this.sheetKind === 'fork' || this.sheetKind === 'usage') { this.toolSheetOpen = false; } this.follow = true; this.quietNotice = ''; this.reminders.refreshPermission(); }
+    const sessionChanged = session !== this.viewSession;
+    if (sessionChanged) { this.closePopups(); this.mention = closedSkillMention(); this.caret = 0; this.messageKeyCache.clear(); if (this.store.pane.startsWith('panel-') && this.store.pane !== 'panel-prompts' && this.panelScope !== session) { this.store.pane = 'chat'; } this.viewSession = session; this.focusedMessage = ''; this.viewContent = ''; this.sessionSearch = ''; this.reasoningOpen = []; if (this.sheetKind === 'tool' || this.sheetKind === 'session' || this.sheetKind === 'attachment' || this.sheetKind === 'model' || this.sheetKind === 'agent' || this.sheetKind === 'export' || this.sheetKind === 'fork' || this.sheetKind === 'usage') { this.toolSheetOpen = false; } this.follow = true; this.quietNotice = ''; this.reminders.refreshPermission(); }
     this.syncNavigation();
-    const display = conversationTurns(this.store.messages);
-    const content = display.map((message: ChatMessage) => messageKey(message)).join('|') + '/' + this.store.interactions.map((item: Interaction) => item.id).join('|');
-    if (this.viewContent === content && this.viewInteractions === this.store.interactions) { return; }
-    this.viewMessages = display; this.viewInteractions = this.store.interactions;
-    const ids = display.map((m: ChatMessage) => m.id);
-    this.reasoningOpen = this.reasoningOpen.filter((id: string) => ids.indexOf(id) >= 0);
-    if (this.panelVisible('tool')) { const tool = this.store.messages.flatMap((m: ChatMessage) => m.tools).find((t: ToolItem) => t.id === this.selectedTool.id); if (tool) { this.selectedTool = tool; } }
-    this.messageSource.update(display);
-    const changed = content !== this.viewContent; this.viewContent = content;
-    if (changed && this.follow && this.store.pane === 'chat' && this.scrollTimer < 0) { this.scrollTimer = setTimeout(() => { this.scrollTimer = -1; if (this.follow && this.store.pane === 'chat') { this.scroller.scrollEdge(Edge.Bottom); } }, 40); }
+    // Drafting and form-field edits also trigger @Watch. Only re-key the whole
+    // history when the transcript array itself was replaced. AppStore always
+    // replaces arrays instead of mutating them. Interaction IDs are cheap to
+    // compare and preserve scrolling when a new question or approval appears.
+    const interactionIDs = this.store.interactions.map((item: Interaction) => item.id).join('|');
+    const messagesChanged = sessionChanged || this.store.messages !== this.viewMessageSource;
+    const interactionsChanged = sessionChanged || interactionIDs !== this.viewInteractionIDs;
+    if (!messagesChanged && !interactionsChanged) { return; }
+    this.viewInteractionIDs = interactionIDs;
+    let contentChanged = false;
+    if (messagesChanged) {
+      this.viewMessageSource = this.store.messages;
+      const display = conversationTurns(this.store.messages);
+      const content = this.transcriptSignature(this.store.messages);
+      if (sessionChanged || content !== this.viewContent) {
+        contentChanged = true; this.viewContent = content; this.viewMessages = display;
+        const ids = display.map((m: ChatMessage) => m.id);
+        this.reasoningOpen = this.reasoningOpen.filter((id: string) => ids.indexOf(id) >= 0);
+        if (this.panelVisible('tool')) { const tool = this.store.messages.flatMap((m: ChatMessage) => m.tools).find((t: ToolItem) => t.id === this.selectedTool.id); if (tool) { this.selectedTool = tool; } }
+        this.messageSource.update(display);
+      }
+    }
+    if ((contentChanged || interactionsChanged) && this.follow && this.store.pane === 'chat' && this.scrollTimer < 0) { this.scrollTimer = setTimeout(() => { this.scrollTimer = -1; if (this.follow && this.store.pane === 'chat') { this.scroller.scrollEdge(Edge.Bottom); } }, 40); }
   }
   private syncNavigation(): void {
     const names = this.navigation.getAllPathName();
@@ -299,6 +355,7 @@ struct Index {
       secondaryButton: { value: '放弃修改', action: (): void => { this.promptLibrary.cancel(); } } });
   }
   private insertPrompt(text: string): void {
+    this.mention = closedSkillMention();
     if (this.store.insertPromptTemplate(text)) { this.promptLibrary.cancel(); this.store.pane = 'chat'; this.toast('已插入输入栏，可修改后发送'); }
     else { this.toast(this.store.error || '当前输入栏暂不可编辑'); }
   }
@@ -687,38 +744,43 @@ struct Index {
     if (this.quietNotice) { return this.quietNotice + ' · 点击收起'; }
     return this.store.status || '未连接';
   }
+  private chatStatusColor(): ResourceColor {
+    if (this.store.cacheRestored) { return C.warning; }
+    if (this.pickingAttachments || this.store.interrupting || this.store.working) { return C.accent; }
+    if (this.store.pendingSend || this.store.modelUncertain || this.store.agentUncertain || this.store.interactions.length) { return C.warning; }
+    if (this.quietNotice) { return this.store.reminderQuiet === 'failed' ? C.danger : this.store.reminderQuiet === 'completed' ? C.success : C.warning; }
+    if (this.store.draftNotice) { return this.store.draftNotice.indexOf('已恢复') >= 0 ? C.accent : C.danger; }
+    if (this.store.status === '实时连接' || this.store.status === '已连接') { return C.success; }
+    if (this.store.status === '认证失败' || this.store.status === '证书校验失败') { return C.danger; }
+    return C.muted;
+  }
+  private chatStatusActionable(): boolean {
+    return ((this.store.pendingSend || this.store.modelUncertain) && !this.store.busy) || this.store.interactions.length > 0 || !!this.quietNotice;
+  }
   @Builder
-  composerStatus() {
-    Text(this.chatStatus()).id(this.store.pendingSend ? 'verify-send' : 'chat-status').fontSize(9).lineHeight(10).fontColor(C.secondary).maxLines(1)
-      .textOverflow({ overflow: TextOverflow.Ellipsis }).width('88%').height(10).textAlign(TextAlign.Center)
-      .position({ x: '50%', y: '100%' }).translate({ x: '-50%', y: -10 })
-      .accessibilityText(this.chatStatus()).onClick(() => {
-        if ((this.store.pendingSend || this.store.modelUncertain) && !this.store.busy) { this.store.sync(); }
-        else if (this.store.interactions.length) { this.navigate('pending'); }
-        else if (this.quietNotice) { this.quietNotice = ''; }
-      })
+  chatStatusChip() {
+    Row() {
+      Row({ space: 6 }) {
+        StatusLed({ color: this.chatStatusColor(), ledSize: 5 })
+        Text(this.chatStatus()).id(this.store.pendingSend ? 'verify-send' : 'chat-status')
+          .fontSize(11).lineHeight(14).fontColor(C.secondary).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          .constraintSize({ maxWidth: Math.max(160, Math.min(520, this.viewportWidth - 140)) })
+      }.padding({ left: 10, right: 10, top: 4, bottom: 4 }).constraintSize({ minHeight: 24 })
+        .backgroundColor(C.glass_fill)
+        .border({ width: 0.5, color: C.glass_stroke }).borderRadius(999)
+        .accessibilityText(this.chatStatus())
+        .onClick(() => {
+          if (!this.chatStatusActionable()) { return; }
+          if ((this.store.pendingSend || this.store.modelUncertain) && !this.store.busy) { this.store.sync(); }
+          else if (this.store.interactions.length) { this.navigate('pending'); }
+          else if (this.quietNotice) { this.quietNotice = ''; }
+        })
+    }.width('100%').justifyContent(FlexAlign.Center)
   }
   @Builder
   chatHeading() {
     Column({ space: 4 }) {
-      if (this.store.connected) {
-        Row({ space: 10 }) {
-          Text(this.store.sessionTitle || '新对话').id('conversation-title').fontSize(13).fontColor(C.secondary)
-            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).padding({ left: 12, right: 12, top: 8, bottom: 8 })
-            .constraintSize({ maxWidth: Math.max(110, (this.viewportWidth - (this.wide && this.sidebarOpen ? 280 : 0)) * 0.58) }).flexShrink(1)
-            .backgroundEffect({ radius: 24, saturation: 1.15, color: C.glass_fill })
-            .border({ width: 0.5, color: C.glass_stroke }).borderRadius(999)
-          Blank().layoutWeight(1)
-          if (this.store.sessionID) {
-            Button(this.store.agents.find((a: AgentItem) => a.id === this.store.agentID)?.name || this.store.agentID || '默认 Agent', { type: ButtonType.Normal })
-              .id('agent-select').fontSize(13).fontColor(C.secondary).height(40)
-              .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis }).constraintSize({ maxWidth: 140 })
-              .padding({ left: 12, right: 12 }).backgroundColor(Color.Transparent).backgroundEffect({ radius: 24, saturation: 1.15, color: C.glass_fill })
-              .border({ width: 0.5, color: C.glass_stroke }).borderRadius(999).accessibilityText('选择会话 Agent')
-              .onClick(() => { this.openSheet('agent'); this.store.refreshAgentState(); })
-          }
-        }.width('100%').height(44)
-      }
+      this.chatStatusChip()
       if (this.store.parentSessionID) {
         Row({ space: 8 }) {
           Text(this.store.branchBoundary ? '分叉会话 · ' + this.store.branchBoundary : '子会话')
@@ -792,16 +854,27 @@ struct Index {
             }
           }.width('100%').height(36)
         }
+        if (this.mention.start >= 0) { this.skillMentionPanel() }
         Row({ space: 6 }) {
           Button({ type: ButtonType.Circle }) { SymbolGlyph($r('sys.symbol.plus')).fontSize(18).fontColor([C.secondary]) }
             .id('attachment-add').accessibilityText('添加附件').width(40).height(40).padding(0).margin({ bottom: 1 }).backgroundColor(Color.Transparent)
             .enabled(!!this.store.sessionID && !this.store.busy && !this.store.pendingSend && !this.pickingAttachments)
-            .onClick(() => { this.dismissKeyboard(); this.store.error = ''; this.modelPopupOpen = false; this.workspacePopupOpen = false; this.attachmentPopupOpen = !this.attachmentPopupOpen; })
+            .onClick(() => { this.dismissKeyboard(); this.mention = closedSkillMention(); this.store.error = ''; this.modelPopupOpen = false; this.workspacePopupOpen = false; this.attachmentPopupOpen = !this.attachmentPopupOpen; })
             .bindPopup(this.attachmentPopupOpen, this.surfacePopupOptions('attachment'))
-          TextArea({ placeholder: this.store.sessionID ? '发消息，或描述一个任务…' : '选择项目后开始对话', text: this.store.draft }).id('chat-input')
+          TextArea({ placeholder: this.store.sessionID ? '发消息，或描述一个任务…' : '选择项目后开始对话', text: this.store.draft, controller: this.inputController }).id('chat-input')
             .minLines(1).maxLines(5).constraintSize({ minHeight: 42, maxHeight: 148 }).maxLength(20000).layoutWeight(1).fontSize(15).fontWeight(FontWeight.Normal).lineHeight(22)
             .padding({ left: 0, right: 0, top: 10, bottom: 10 }).fontColor(C.text).placeholderColor(C.muted).caretColor(C.accent)
-            .backgroundColor(Color.Transparent).borderRadius(0).enabled(!this.store.pendingSend && !!this.store.sessionID).onChange((value: string) => { this.store.updateDraft(value); })
+            .backgroundColor(Color.Transparent).borderRadius(0).enabled(!this.store.pendingSend && !!this.store.sessionID)
+            .onChange((value: string) => {
+              const delta = value.length - this.store.draft.length;
+              const caret = Math.max(0, Math.min(value.length, this.caret + delta));
+              this.store.updateDraft(value); this.caret = caret; this.refreshSkillMention(value, caret);
+            })
+            .onTextSelectionChange((start: number, end: number) => {
+              this.caret = end;
+              if (start === end) { this.refreshSkillMention(this.store.draft, end); }
+              else if (this.mention.start >= 0) { this.mention = closedSkillMention(); }
+            })
           if (this.store.working && !this.store.draft.trim() && !this.store.attachments.length && !this.store.pendingSend) {
             Button({ type: ButtonType.Circle }) { Text('■').fontSize(16).fontColor(C.danger) }
               .id('stop-button').accessibilityText('停止生成').width(40).height(40).padding(0)
@@ -817,7 +890,7 @@ struct Index {
             }.id('send-button').accessibilityText(this.store.pendingSend ? '重试发送' : '发送消息').width(40).padding(0).height(40).margin({ bottom: 1 })
               .backgroundColor(this.store.draft.trim() || this.store.attachments.length || this.store.pendingSend ? C.btn : C.field)
               .enabled(this.store.canSendMessages() && !this.store.busy && !this.store.modelBusy && !this.store.modelUncertain && !this.store.agentBusy && !this.store.agentUncertain && !this.store.forkBusy && !this.store.compactionBusy && ['submitting', 'queued', 'running'].indexOf(this.store.compaction.state) < 0 && !this.pickingAttachments && !!this.store.sessionID && (!!this.store.draft.trim() || !!this.store.attachments.length || !!this.store.pendingSend))
-              .onClick(() => { this.follow = true; this.store.send(); })
+              .onClick(() => { this.follow = true; this.mention = closedSkillMention(); this.store.send(); })
           }
         }.id('composer-field').alignItems(VerticalAlign.Bottom).padding({ left: 5, right: 7, top: 6, bottom: 6 }).width('100%')
           .backgroundEffect({ radius: 22, saturation: 1.15, brightness: 1.0, color: C.glass_fill })
@@ -832,8 +905,14 @@ struct Index {
       }.id('chat-composer').padding({ left: 16, right: 16, top: 8, bottom: 10 }).width('100%').constraintSize({ maxWidth: 860 })
         .align(Alignment.Bottom)
         .onAreaChange((_old: Area, area: Area): void => { const height = Number(area.height); if (Math.abs(this.composerHeight - height) > 0.5) { this.composerHeight = height; } })
-      this.composerStatus()
     }.id('chat-stage').layoutWeight(1).width('100%').clip(false).backgroundColor(C.page)
+  }
+  @Builder
+  skillMentionPanel() {
+    SkillMentionPanel({ skills: this.store.skills, query: this.mention.query, loading: this.store.skillLoading,
+      loaded: this.store.skillsLoaded, error: this.store.skillError,
+      onSelect: (item: SkillItem): void => { this.chooseSkill(item); },
+      onRefresh: (): void => { this.store.loadSkills(); } })
   }
   @Builder
   diffCard(diff: DiffItem) { DiffContent({ diff: diff, onCopy: (text: string): void => { this.copy(text); } }) }
@@ -1027,6 +1106,16 @@ struct Index {
         .onClick(() => { this.attachmentPopupOpen = false; this.pickAttachments(false); })
       Button('常用提示词', { type: ButtonType.Normal }).id('attachment-prompts').width('100%').height(48).fontSize(15).fontColor(C.text).backgroundColor(Color.Transparent).borderRadius(12)
         .onClick(() => { this.attachmentPopupOpen = false; this.openSheet('prompts'); })
+      Button({ type: ButtonType.Normal }) {
+        Column({ space: 4 }) {
+          Text('切换 Agent').fontSize(15).fontWeight(FontWeight.Medium).fontColor(C.text).width('100%')
+          Text('当前：' + this.agentLabel()).fontSize(12).fontColor(C.secondary).width('100%')
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        }.alignItems(HorizontalAlign.Start).width('100%')
+      }.id('attachment-agent').width('100%').constraintSize({ minHeight: 62 }).padding({ left: 14, right: 14, top: 10, bottom: 10 })
+        .backgroundColor(Color.Transparent).borderRadius(12).accessibilityText('切换 Agent')
+        .enabled(!!this.store.sessionID)
+        .onClick(() => { this.attachmentPopupOpen = false; this.openSheet('agent'); this.store.refreshAgentState(); })
       Divider().color(C.separator).margin({ left: 14, right: 14, top: 2, bottom: 2 })
       Text('最多 4 个，合计 1 MB；图片会压缩').fontSize(11).fontColor(C.muted).padding({ left: 14, right: 14, top: 6, bottom: 8 }).width('100%')
     }.id('attachment-picker').width('100%').padding({ left: 8, right: 8, top: 8, bottom: 8 }).backgroundColor(Color.Transparent).borderRadius(22)

@@ -48,6 +48,7 @@ load('entry/src/main/ets/domain/SessionUsage.ts', '../domain/SessionUsage');
 load('entry/src/main/ets/data/DedicatedTrust.ets', './DedicatedTrust');
 load('entry/src/main/ets/domain/Agents.ts', '../domain/Agents');
 load('entry/src/main/ets/domain/TranscriptExport.ts', '../domain/TranscriptExport');
+load('entry/src/main/ets/domain/SessionTitles.ts', '../domain/SessionTitles');
 load('entry/src/main/ets/data/Protocol.ets', '../data/Protocol');
 load('entry/src/main/ets/presentation/ProviderStore.ets', './ProviderStore');
 const notifications = load('entry/src/main/ets/domain/Notifications.ts', '../domain/Notifications');

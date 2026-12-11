@@ -1,5 +1,7 @@
 import { SessionUsage, usageValue, CompactRecord } from '../domain/SessionUsage';
 import { AgentItem, selectableAgents } from '../domain/Agents';
+import { SkillItem } from '../domain/Skills';
+import { displaySessionTitle } from '../domain/SessionTitles';
 import { ExportPage } from '../domain/TranscriptExport';
 import { Attachment, historyAttachment } from '../domain/Attachments';
 import { http } from '@kit.NetworkKit';
@@ -45,6 +47,7 @@ interface HistoryPage { data: Object[]; cursor: HistoryCursor; }
 interface ForkRequest { before?: string; }
 interface CompactRequest { id: string; delivery: string; }
 interface RenameSessionRequest { title: string; }
+interface GenerateTitleRequest { title: string; }
 interface ApprovalPatchInput { file: string; patch: string; }
 
 export function parseApproval(request: Json): ApprovalPreview {
@@ -166,9 +169,10 @@ export class Protocol {
   }
   parseSession(value: Object, directory: string = ''): SessionItem {
     const s = object(value); const location = object(s['location']); const model = object(s['model']);
-    return { id: string(s['id']), title: string(s['title'], '未命名会话'), directory: string(location['directory'], directory),
+    const parentID = string(object(s['fork'])['sessionID'], string(s['parentID'])); const rawTitle = string(s['title']);
+    return { id: string(s['id']), title: displaySessionTitle(rawTitle, parentID), rawTitle: rawTitle, directory: string(location['directory'], directory),
       status: 'idle', model: model['id'] ? string(model['providerID']) + '/' + string(model['id']) : '',
-      variant: string(model['variant']) === 'default' ? '' : string(model['variant']), agent: string(s['agent']), parentID: string(object(s['fork'])['sessionID'], string(s['parentID'])), forkType: string(object(object(s['fork'])['boundary'])['type']), forkBefore: string(object(object(s['fork'])['boundary'])['messageID']), updated: Number(object(s['time'])['updated']) || 0, archived: !!object(s['time'])['archived'] };
+      variant: string(model['variant']) === 'default' ? '' : string(model['variant']), agent: string(s['agent']), parentID: parentID, forkType: string(object(object(s['fork'])['boundary'])['type']), forkBefore: string(object(object(s['fork'])['boundary'])['messageID']), updated: Number(object(s['time'])['updated']) || 0, archived: !!object(s['time'])['archived'] };
   }
   async session(id: string): Promise<SessionItem> {
     const session = this.parseSession(object(await this.request('/api/session/' + encodeURIComponent(id)))['data']);
@@ -185,6 +189,10 @@ export class Protocol {
   async sessions(directory: string): Promise<SessionItem[]> { return (await this.sessionPage(directory)).sessions; }
   async renameSession(id: string, title: string): Promise<void> {
     await this.request('/api/session/' + encodeURIComponent(id), 'PATCH' as http.RequestMethod, { title: title } as RenameSessionRequest);
+  }
+  // An empty title asks OpenCode to generate one from the first user message.
+  async generateTitle(id: string): Promise<void> {
+    await this.request('/api/session/' + encodeURIComponent(id), 'PATCH' as http.RequestMethod, { title: '' } as GenerateTitleRequest);
   }
   async deleteSession(id: string): Promise<void> {
     await this.request('/api/session/' + encodeURIComponent(id), http.RequestMethod.DELETE);
@@ -227,6 +235,17 @@ export class Protocol {
       return { id: string(a['id']), name: string(a['name'], string(a['id'])).slice(0, 200), description: string(a['description']).slice(0, 2000),
         mode: string(a['mode']), hidden: a['hidden'] === true, model: model['id'] ? string(model['providerID']) + '/' + string(model['id']) : '' };
     }));
+  }
+  async skills(directory: string): Promise<SkillItem[]> {
+    const result: SkillItem[] = []; const seen = new Set<string>();
+    rows(await this.request('/api/skill?' + this.scope(directory))).forEach((value: Object) => {
+      const s = object(value); const id = string(s['id']).trim();
+      if (!id || seen.has(id)) { return; }
+      seen.add(id);
+      result.push({ id: id.slice(0, 200), name: string(s['name'], id).slice(0, 200),
+        description: string(s['description']).slice(0, 1000), autoinvoke: s['autoinvoke'] !== false });
+    });
+    return result;
   }
   async exportBoundary(id: string): Promise<string> {
     const response = await this.request('/api/session/' + encodeURIComponent(id) + '/message?limit=1&order=desc');

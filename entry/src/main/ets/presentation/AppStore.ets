@@ -4,6 +4,8 @@ import { ModelPreferences, emptyModelPreferences, enabledModels, setModelEnabled
 import { prepareConnection, sameConnectionIdentity, ConnectionInput } from '../domain/Connections';
 import { SessionUsage, emptyUsage, CompactRecord } from '../domain/SessionUsage';
 import { AgentItem } from '../domain/Agents';
+import { SkillItem } from '../domain/Skills';
+import { displaySessionTitle, isLegacyDefaultTitle } from '../domain/SessionTitles';
 import { TranscriptExporter, ExportDocument, ExportCancelled } from '../domain/TranscriptExport';
 import { Attachment, PromptFile, attachmentProblem, promptFiles, ATTACHMENT_LIMIT, attachmentBytes } from '../domain/Attachments';
 import { common } from '@kit.AbilityKit';
@@ -16,7 +18,7 @@ import { ServerConfig, ProjectItem, SessionItem, ModelItem, ChatMessage, Interac
 import { TaskNotification, TaskNotifySink, NoopTaskNotifier, NotificationLedger, NotificationKind, NotificationTarget,
   pendingNotificationKind, completionEventID, taskNotificationKind, isQuietReminder } from '../domain/Notifications';
 
-interface CreateRequest { id: string; title: string; location: LocationRequest; }
+interface CreateRequest { id: string; location: LocationRequest; }
 interface LocationRequest { directory: string; }
 interface PromptRequest { id: string; text: string; delivery: string; resume: boolean; files?: PromptFile[]; }
 interface ModelRef { id: string; providerID: string; variant?: string; }
@@ -62,6 +64,7 @@ export class AppStore {
   directory: string = '';
   sessionID: string = '';
   sessionTitle: string = '';
+  private sessionTitleRaw: string = '';
   models: ModelItem[] = [];
   modelID: string = '';
   modelVariant: string = '';
@@ -78,6 +81,42 @@ export class AppStore {
   agentLoading: boolean = false;
   agentUncertain: boolean = false;
   private agentEpoch: number = 0;
+  skills: SkillItem[] = [];
+  skillsLoaded: boolean = false;
+  skillLoading: boolean = false;
+  skillError: string = '';
+  private skillEpoch: number = 0;
+  private titleRepair: Set<string> = new Set<string>();
+  private repairSessionTitle(id: string): void {
+    const api = this.api;
+    if (!api || this.networkBlocked || this.sessionID !== id || this.parentSessionID) { return; }
+    if (!isLegacyDefaultTitle(this.sessionTitleRaw)) { return; }
+    const key = this.controlKey();
+    if (this.titleRepair.has(key)) { return; }
+    this.titleRepair.add(key);
+    api.generateTitle(id).catch((): void => {});
+  }
+  private resetSkills(): void {
+    this.skillEpoch++; this.skills = []; this.skillsLoaded = false; this.skillLoading = false; this.skillError = '';
+  }
+  async loadSkills(): Promise<void> {
+    const api = this.api; const directory = this.directory;
+    if (!api || !directory || this.networkBlocked) { return; }
+    const epoch = ++this.skillEpoch; this.skillLoading = true; this.skillError = '';
+    try {
+      const skills = await api.skills(directory);
+      if (epoch === this.skillEpoch && api === this.api && directory === this.directory && !this.networkBlocked) {
+        this.skills = skills; this.skillsLoaded = true;
+      }
+    } catch (e) {
+      if (epoch === this.skillEpoch && api === this.api && directory === this.directory) {
+        this.skillsLoaded = true;
+        this.skillError = e instanceof ApiError && e.code === 404 ? '当前服务器未提供技能列表' : '技能列表未能读取，请重试';
+      }
+    } finally {
+      if (epoch === this.skillEpoch) { this.skillLoading = false; }
+    }
+  }
   private selectionEpoch: number = 0;
   exporting: boolean = false;
   exportCount: number = 0;
@@ -230,7 +269,9 @@ export class AppStore {
     catch (error) { this.error = (error as Error).message; return false; }
   }
   updateDraft(text: string): void {
-    this.draft = text.slice(0, 20000); this.draftRevision++; this.draftRestored = false; this.draftDirty = true; this.draftNotice = '';
+    this.draft = text.slice(0, 20000); this.draftRevision++; this.draftDirty = true;
+    if (this.draftRestored) { this.draftRestored = false; }
+    if (this.draftNotice) { this.draftNotice = ''; }
     if (this.draftTimer >= 0) { clearTimeout(this.draftTimer); }
     this.draftTimer = setTimeout(() => { this.draftTimer = -1; this.flushTextDraft(); }, 750);
   }
@@ -242,7 +283,7 @@ export class AppStore {
     const revision = this.draftRevision; const epoch = this.cacheEpoch; const generation = this.generation;
     const text = clear ? '' : this.draft; const id = this.sessionID; const directory = this.directory; this.draftDirty = false;
     try { await this.textDraftStore.saveDraft(config, directory, id, text); this.refreshCacheSize();
-      if (generation === this.generation && epoch === this.cacheEpoch && revision === this.draftRevision) { this.draftNotice = clear || !text ? '' : '文本草稿已加密保存'; }
+      if (generation === this.generation && epoch === this.cacheEpoch && revision === this.draftRevision) { this.draftNotice = ''; }
     }
     catch (_) { if (generation === this.generation && epoch === this.cacheEpoch && revision === this.draftRevision) {
       this.draftDirty = !clear; this.draftNotice = '文本草稿未能保存，请保留当前页面';
@@ -475,8 +516,8 @@ export class AppStore {
     try {
       await api.renameSession(id, value);
       if (api !== this.api || server !== this.connected) { return false; }
-      this.sessions = this.sessions.map((s: SessionItem): SessionItem => s.id === id ? { id: s.id, title: value, directory: s.directory, status: s.status, model: s.model, agent: s.agent, parentID: s.parentID, forkType: s.forkType, forkBefore: s.forkBefore, updated: s.updated, archived: s.archived } : s);
-      if (this.sessionID === id) { this.sessionTitle = value; }
+      this.sessions = this.sessions.map((s: SessionItem): SessionItem => s.id === id ? { id: s.id, title: value, rawTitle: value, directory: s.directory, status: s.status, model: s.model, agent: s.agent, parentID: s.parentID, forkType: s.forkType, forkBefore: s.forkBefore, updated: s.updated, archived: s.archived } : s);
+      if (this.sessionID === id) { this.sessionTitle = value; this.sessionTitleRaw = value; }
       if (this.sessionPreferences.some((p: SessionPreference) => p.id === id)) {
         this.sessionPreferences = this.sessionPreferences.map((p: SessionPreference): SessionPreference => ({ id: p.id, pinned: p.pinned, archived: p.archived, directory: p.directory, title: p.id === id ? value : p.title }));
         try { await this.storage.saveSessionPreferences(server, this.sessionPreferences); }
@@ -828,12 +869,13 @@ export class AppStore {
     this.sessionCursor = ''; this.sessionQuery = ''; this.sessionsBusy = false; this.sessionsError = ''; this.sessionPreferences = []; this.pendingCreateID = '';
     this.sessionMutationBusy = false; this.sessionPreferenceBusy = false; this.runningSessions = []; this.runningUnknown = false; this.showArchived = false;
     this.cancelExport(); this.agentEpoch++; this.agents = []; this.agentID = ''; this.agentError = ''; this.agentBusy = false; this.agentLoading = false; this.agentUncertain = false;
+    this.resetSkills(); this.titleRepair.clear();
     this.providers.attach(undefined, '', async (): Promise<void> => {});
     this.cacheRestored = false; this.lastHistorySync = 0; this.lastProbe = 0; this.draftRevision++; this.draftDirty = false; this.draftRestored = false; this.draftNotice = '';
     this.clearTimeline(); this.generation++; this.transcriptEpoch++; this.readingHistory = false; this.newerAvailable = false; this.networkBlocked = false; this.stopNetwork(); this.api = undefined; this.connected = ''; this.status = '未连接'; this.modelVariant = ''; this.modelPreferenceEpoch++; this.modelPreferences = emptyModelPreferences(); this.modelPreferencesBusy = false; this.modelPreferencesError = '';
     this.projects = []; this.sessions = []; this.models = []; this.messages = []; this.interactions = []; this.permissionError = ''; this.permissionEpoch++;
     this.diffs = []; this.files = []; this.fileContent = ''; this.filePath = ''; this.directory = '';
-    this.sessionID = ''; this.sessionTitle = ''; this.cursor = ''; this.tailLoaded = false; this.working = false; this.interrupting = false;
+    this.sessionID = ''; this.sessionTitle = ''; this.sessionTitleRaw = ''; this.cursor = ''; this.tailLoaded = false; this.working = false; this.interrupting = false;
     this.resetSessionControl(); this.pendingSend = undefined; this.draft = ''; this.attachments = []; this.modelID = ''; this.eventIDs = []; this.syncing = false; this.syncAgain = false; this.busy = false;
     this.notificationLedger = new NotificationLedger(); this.notifyBaseline = false; this.syncSuppressNotify = false;
     this.pendingBaseline = true; this.pendingSuppressNotify = false; this.taskIdlePending = false; this.runningTokens = new Map<string, number>();
@@ -945,6 +987,10 @@ export class AppStore {
       this.streamReady = true; this.status = '实时连接'; this.attempts = 0; this.queueSync(); return;
     }
     const location = string(object(event['location'])['directory']);
+    if (type === 'skill.updated') {
+      if (!location || location === this.directory) { this.skillsLoaded = false; this.loadSkills(); }
+      return;
+    }
     const data = object(event['data']); const sessionID = string(data['sessionID'], string(object(data['form'])['sessionID']));
     if (sessionID && type === 'session.idle') { this.runningSessions = this.runningSessions.filter((id: string) => id !== sessionID); }
     else if (sessionID && /^session\.(text|reasoning)\./.test(type)) {
@@ -988,8 +1034,9 @@ export class AppStore {
     this.sessionsEpoch++; this.sessionCursor = ''; this.sessionQuery = ''; this.sessionsBusy = false; this.sessionsError = ''; this.showArchived = false;
     this.clearTimeline(); this.generation++; this.streamClose?.(); const generation = this.generation; const api = this.api;
     this.cancelExport(); this.agentEpoch++; this.agents = []; this.agentID = ''; this.agentError = ''; this.agentBusy = false; this.agentLoading = false; this.agentUncertain = false;
+    this.resetSkills(); this.titleRepair.clear();
     this.providers.attach(api, directory.trim(), async (): Promise<void> => { await this.refreshModels(); });
-    this.pendingSend = undefined; this.draft = ''; this.attachments = []; this.directory = directory.trim(); this.sessionID = ''; this.modelID = ''; this.modelVariant = ''; this.resetSessionControl(); this.sessions = []; this.models = []; this.messages = []; this.interactions = []; this.permissionError = ''; this.permissionEpoch++; this.diffs = [];
+    this.pendingSend = undefined; this.draft = ''; this.attachments = []; this.directory = directory.trim(); this.sessionID = ''; this.sessionTitleRaw = ''; this.modelID = ''; this.modelVariant = ''; this.resetSessionControl(); this.sessions = []; this.models = []; this.messages = []; this.interactions = []; this.permissionError = ''; this.permissionEpoch++; this.diffs = [];
     this.fileContent = ''; this.filePath = ''; this.files = []; this.fileTruncated = false; this.cursor = ''; this.tailLoaded = false; this.readingHistory = false; this.newerAvailable = false; this.transcriptEpoch++; this.error = ''; this.busy = true; this.syncing = false;
     try {
       await api.request('/api/location?' + api.scope(this.directory));
@@ -997,6 +1044,7 @@ export class AppStore {
       const models = await api.models(this.directory);
       if (generation !== this.generation) { return; }
       await this.loadAgents(); if (generation !== this.generation) { return; }
+      this.loadSkills();
       this.sessions = page.sessions; this.sessionCursor = page.cursor; this.models = models; this.manualPath = this.directory; this.pane = 'projects';
       this.savePosition(); this.openStream(); this.queueWorkspace();
     } catch (e) { if (generation === this.generation) { this.sessionsError = (e as Error).message; this.fail(e as Error); this.openStream(); } }
@@ -1025,10 +1073,10 @@ export class AppStore {
     const id = this.pendingCreateID || this.newSessionID(); this.pendingCreateID = id;
     try {
       const result = object(await this.api.request('/api/session', http.RequestMethod.POST,
-        { id: id, title: '新的开发会话', location: { directory: this.directory } } as CreateRequest));
+        { id: id, location: { directory: this.directory } } as CreateRequest));
       if (generation !== this.generation) { return; }
-      const s = object(result['data']);
-      const session: SessionItem = { id: string(s['id'], id), title: string(s['title'], '新的开发会话'), directory: this.directory, model: '', status: 'idle' };
+      const s = object(result['data']); const rawTitle = string(s['title']);
+      const session: SessionItem = { id: string(s['id'], id), title: displaySessionTitle(rawTitle), rawTitle: rawTitle, directory: this.directory, model: '', status: 'idle' };
       this.sessions = [session].concat(this.sessions.filter((item: SessionItem) => item.id !== session.id)).slice(0, 50);
       if (preferred) { await this.rememberPreferredModel(preferred); }
       await this.openSession(session);
@@ -1058,7 +1106,7 @@ export class AppStore {
       if (config) { try { await this.transcriptCache.remove(config, directory, id); this.refreshCacheSize(); } catch (_) { this.cacheNotice = '会话已删除，本机缓存未完全清理'; } }
       if (this.sessionID === id) {
         this.clearTimeline(); this.cancelExport(); this.generation++; this.streamClose?.(); this.streamClose = undefined;
-        this.sessionID = ''; this.sessionTitle = ''; this.modelID = ''; this.modelVariant = ''; this.agentID = '';
+        this.sessionID = ''; this.sessionTitle = ''; this.sessionTitleRaw = ''; this.modelID = ''; this.modelVariant = ''; this.agentID = '';
         this.draft = ''; this.attachments = []; this.pendingSend = undefined;
         this.draftRevision++; this.draftDirty = false; this.draftRestored = false; this.draftNotice = '';
         this.working = false; this.interrupting = false; this.pane = 'projects'; this.resetSessionControl();
@@ -1082,7 +1130,7 @@ export class AppStore {
     this.transcriptEpoch++; this.readingHistory = false; this.newerAvailable = false;
     this.draftRevision++; this.draftDirty = false; this.draftRestored = false; this.draftNotice = '';
     this.cacheRestored = false; this.lastHistorySync = 0; this.lastProbe = 0; this.sessionVersion = 0; this.probeEpoch++; this.probeBusy = false;
-    this.sessionID = session.id; this.sessionTitle = session.title; this.modelID = session.model; this.modelVariant = session.variant || ''; this.resetSessionControl(); this.parentSessionID = session.parentID || ''; this.branchBoundary = session.forkType === 'before' ? '所选消息之前' : session.forkType === 'through' ? '创建分叉时的最后一条消息' : '';
+    this.sessionID = session.id; this.sessionTitleRaw = session.rawTitle !== undefined ? session.rawTitle : session.title; this.sessionTitle = displaySessionTitle(this.sessionTitleRaw, session.parentID || ''); this.modelID = session.model; this.modelVariant = session.variant || ''; this.resetSessionControl(); this.parentSessionID = session.parentID || ''; this.branchBoundary = session.forkType === 'before' ? '所选消息之前' : session.forkType === 'through' ? '创建分叉时的最后一条消息' : '';
     // Existing history and pending items are seeded on the first sync; they are
     // never announced as new while the user is opening the conversation.
     this.notifyBaseline = true; this.taskIdlePending = false;
@@ -1094,7 +1142,11 @@ export class AppStore {
     if (generation !== this.generation) { return; }
     await this.restoreTextDraft(generation);
     if (generation !== this.generation) { return; }
-    await this.sync(); if (generation === this.generation) { this.busy = false; }
+    await this.sync();
+    if (generation === this.generation) {
+      if (this.sessionID === session.id && !this.working && this.messages.length > 0) { this.repairSessionTitle(session.id); }
+      this.busy = false;
+    }
   }
   async sync(): Promise<void> {
     if (!this.api || !this.sessionID || !this.active || this.networkBlocked) { return; }
@@ -1150,10 +1202,11 @@ export class AppStore {
         this.sessionVersion = Number(object(detail['time'])['updated']) || 0;
         this.readBranch(detail); this.updateCompactPage(response, inbox);
         this.runningSessions = Object.keys(active);
-        const title = string(detail['title'], this.sessionTitle);
+        this.sessionTitleRaw = string(detail['title'], this.sessionTitleRaw);
+        const title = displaySessionTitle(this.sessionTitleRaw, this.parentSessionID);
         if (title !== this.sessionTitle) {
           this.sessionTitle = title;
-          this.sessions = this.sessions.map((item: SessionItem): SessionItem => ({ id: item.id, title: item.id === id ? title : item.title, directory: item.directory, status: item.status, model: item.model, variant: item.variant, agent: item.agent, parentID: item.parentID, forkType: item.forkType, forkBefore: item.forkBefore, updated: item.updated, archived: item.archived }));
+          this.sessions = this.sessions.map((item: SessionItem): SessionItem => ({ id: item.id, title: item.id === id ? title : item.title, rawTitle: item.id === id ? this.sessionTitleRaw : item.rawTitle, directory: item.directory, status: item.status, model: item.model, variant: item.variant, agent: item.agent, parentID: item.parentID, forkType: item.forkType, forkBefore: item.forkBefore, updated: item.updated, archived: item.archived }));
         }
         const wasWorking = this.working; const wasListedRunning = this.runningSessions.indexOf(id) >= 0;
         if (active[id] !== undefined || inbox.length > 0) { this.working = true; }
@@ -1169,6 +1222,7 @@ export class AppStore {
           if (model['id']) { this.modelID = string(model['providerID']) + '/' + string(model['id']); }
           else { this.modelID = this.agents.find((a: AgentItem) => a.id === this.agentID)?.model || ''; }
         }
+        if (!this.working && this.messages.some((m: ChatMessage): boolean => m.role === 'user')) { this.repairSessionTitle(id); }
         this.finishReminderSync(string(detail['outcome']), formsSynced && permissionsSynced);
       }
     } catch (e) {

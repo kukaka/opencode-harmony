@@ -28,6 +28,37 @@ powershell -File scripts/build.ps1 -Install -Launch
 
 使用其他 DevEco 安装位置时，先设置 DEVECO_STUDIO_HOME。指定设备可加 -DeviceTarget；签名安装方式与 IDE 保持一致。脚本不卸载或清空应用数据。
 
+## macOS / Linux 命令行
+
+使用默认的 macOS 安装目录时：
+
+~~~sh
+scripts/build.sh
+~~~
+
+清理后重新构建、安装到模拟器并启动：
+
+~~~sh
+scripts/build.sh --clean
+scripts/build.sh --install --launch
+~~~
+
+Release 构建：
+
+~~~sh
+scripts/build.sh --release
+~~~
+
+其他常用选项：
+
+~~~sh
+scripts/build.sh --device 127.0.0.1:5555
+scripts/build.sh --install --unsigned
+scripts/build.sh --help
+~~~
+
+脚本会自动使用 DevEco 自带的 Hvigor、Node 和 SDK；安装在其他位置时设置 `DEVECO_STUDIO_HOME`，也可单独设置 `DEVECO_SDK_HOME`。安装只执行 `hdc install -r`，不会卸载应用或清空数据。
+
 构建产物位于 entry/build/default/outputs/default。Beta 3 Release 分发源码、未签名 HAP 与 SHA256 校验值；未签名 HAP 仍需使用自己的证书和 Profile 签名后安装。生成的自用签名 HAP 仅适用于 Profile 授权的设备，不公开分发。
 
 ## 连接与服务端
