@@ -138,6 +138,36 @@ await test('running tasks, forms, approvals, inbox work and staged revert block 
 await test('server usage distinguishes missing values from zero and formats USD without estimating context occupancy',()=>{
  const unknown=protocol.parseUsage({});assert.equal(unknown.input,-1);assert.equal(unknown.cost,-1);const zero=protocol.parseUsage({cost:0,tokens:{input:0,output:45,reasoning:0,cache:{read:0,write:0}}});assert.equal(zero.cost,0);assert.equal(usageDomain.costLabel(zero.cost),'$0');assert.equal(usageDomain.costLabel(0.123456),'$0.123456');assert.equal(usageDomain.costLabel(0.0000001),'<$0.000001');assert.equal(usageDomain.tokenLabel(12345),'12,345');for(const value of [-1,NaN,Infinity,'0',null])assert.equal(usageDomain.usageValue(value),-1);
 });
+await test('assistant metadata parses model, agent, tokens and timing for chat telemetry',()=>{
+ const api=new protocol.Protocol({url:'https://example.com',username:'opencode'},'');
+ const row=api.parseMessages({data:[{id:'a',type:'assistant',agent:'build',model:{providerID:'deepseek',id:'v4.1',name:'DeepSeek V4.1 Flash 1214'},time:{created:1000,firstToken:2000,streamed:12000,completed:13000},tokens:{input:10000,output:6000,reasoning:0,cache:{read:360000,write:1000}},content:[{type:'text',text:'done'}]}]})[0];
+ assert.equal(row.agent,'build');assert.equal(row.modelID,'deepseek/v4.1');assert.equal(row.modelLabel,'DeepSeek V4.1 Flash 1214');
+ assert.equal(JSON.stringify(row.tokens),JSON.stringify({input:10000,output:6000,reasoning:0,cacheRead:360000,cacheWrite:1000}));assert.equal(row.created,1000);assert.equal(row.firstToken,2000);assert.equal(row.streamed,12000);assert.equal(row.completed,13000);
+ const nested=api.parseMessages({data:[{id:'n',type:'assistant',payload:{agent:'plan',model:{providerID:'p',modelID:'m'},tokens:{input:10,output:20,reasoning:2,cache:{read:5,write:1}},time:{created:1000,firstToken:1500,streamed:3000,completed:3500}},content:[{type:'text',text:'x'}]}]})[0];
+ assert.equal(nested.agent,'plan');assert.equal(nested.modelID,'p/m');assert.equal(JSON.stringify(nested.tokens),JSON.stringify({input:10,output:20,reasoning:2,cacheRead:5,cacheWrite:1}));assert.equal(nested.firstToken,1500);assert.equal(nested.streamed,3000);assert.equal(nested.completed,3500);
+ const bare=api.parseMessages({data:[{id:'x',type:'assistant',content:[]}]})[0];
+ assert.equal(bare.tokens,undefined);assert.equal(bare.agent,undefined);assert.equal(usageDomain.contextSummary(bare.tokens,128000),'');assert.equal(usageDomain.tokenRate(bare.tokens,0),-1);assert.equal(usageDomain.formatRate(-1),'');
+});
+await test('context occupancy, duration and token rate match TUI stream windows and token sums',()=>{
+ const contextTokens={input:10000,output:6000,reasoning:0,cacheRead:360000,cacheWrite:1000};
+ assert.equal(usageDomain.contextTokenCount(contextTokens),377000);assert.equal(usageDomain.contextSummary(contextTokens,1000000),'377.0K (38%)');
+ assert.equal(usageDomain.contextTokenCount({input:10,output:20,reasoning:2,cacheRead:5,cacheWrite:1}),38);
+ assert.equal(usageDomain.contextSummary(contextTokens,0),'377.0K');assert.equal(usageDomain.contextTokenCount(undefined),-1);
+ assert.equal(usageDomain.formatDuration(12000),'12.0s');assert.equal(usageDomain.formatDuration(65000),'1m 05s');assert.equal(usageDomain.formatDuration(0),'');
+ const rateTokens={input:0,output:2000,reasoning:338,cacheRead:0,cacheWrite:0};
+ assert.equal(usageDomain.generationTokenCount({input:0,output:207,reasoning:198,cacheRead:0,cacheWrite:0}),405);
+ assert.equal(usageDomain.generationDurationMs(1000,2000,12000),10000);assert.equal(usageDomain.generationDurationMs(1000,0,12000),11000);
+ assert.ok(Math.abs(usageDomain.tokenRate(rateTokens,12000)-194.83333333333334)<1e-9);assert.equal(usageDomain.formatRate(usageDomain.tokenRate(rateTokens,12000)),'194.8 tok/s');
+ const first={...message('first','before'),agent:'build',modelID:'deepseek/v4.1',tokens:{input:10,output:150,reasoning:600,cacheRead:0,cacheWrite:0},created:1000,firstToken:2000,streamed:6000,completed:6100};
+ const streamed=core.applyTextDelta([first],'first',0,'text',' after',true)[0];
+ assert.equal(streamed.agent,'build');assert.equal(streamed.modelID,'deepseek/v4.1');assert.equal(streamed.firstToken,2000);assert.equal(streamed.streamed,6000);assert.equal(streamed.completed,6100);
+ const second={...message('second','last'),agent:'plan',modelID:'p/m',tokens:{input:20,output:200,reasoning:100,cacheRead:5,cacheWrite:0},created:7000,firstToken:7500,streamed:10000,completed:10050};
+ const merged=core.mergeAssistantMessages([streamed,second]);
+ assert.equal(merged.agent,'plan');assert.equal(merged.modelID,'p/m');assert.equal(merged.tokens.output,350);assert.equal(merged.tokens.reasoning,700);assert.equal(merged.generationMs,6500);
+ assert.equal(usageDomain.formatRate(usageDomain.tokenRate(merged.tokens,merged.generationMs)),'161.5 tok/s');
+ const missingWindow=core.mergeAssistantMessages([streamed,{...second,streamed:undefined}]);
+ assert.equal(missingWindow.generationMs,0);assert.equal(usageDomain.formatRate(usageDomain.tokenRate(missingWindow.tokens,missingWindow.generationMs)),'');
+});
 await test('usage refresh keeps previous data on failure and ignores another connection late results',async()=>{
  const{s,data,api}=controlStore();await s.refreshUsage();assert.equal(s.usage.input,123);assert.equal(s.usage.cost,0);const request=api.request;api.request=async()=>{throw new Error('offline');};await s.refreshUsage();assert.equal(s.usage.input,123);assert.ok(s.usageError);const g=gate();api.request=async p=>p==='/api/session/parent'?g.promise:request(p);const read=s.refreshUsage();await flush();s.disconnect();g.release({data:data.parent});await read;assert.equal(s.usage.input,-1);
 });

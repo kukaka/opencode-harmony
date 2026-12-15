@@ -6,6 +6,7 @@ import { PromptTemplateStorage } from '../data/PromptTemplateStorage';
 import { ConversationSearchPanel } from '../components/ConversationSearchPanel';
 import { ConversationHit } from '../domain/ConversationSearch';
 import { ModelMenuHost } from '../components/ModelMenuHost';
+import { contextSummary, formatRate, generationDurationMs, generationTokenCount } from '../domain/SessionUsage';
 import { ModelLibrary } from '../components/ModelLibrary';
 import { ForkPanel } from '../components/ForkPanel';
 import { UsagePanel } from '../components/UsagePanel';
@@ -382,6 +383,48 @@ struct Index {
     const model = this.store.models.find((item: ModelItem) => item.id === this.store.modelID);
     return model?.label || this.store.modelID || '选择模型';
   }
+  private modelContextLimit(): number {
+    const model = this.store.models.find((item: ModelItem) => item.id === this.store.modelID);
+    return model?.contextLimit ?? -1;
+  }
+  private assistantContextLabel(): string {
+    for (let i = this.store.messages.length - 1; i >= 0; i--) {
+      const message = this.store.messages[i];
+      if (message.role === 'assistant') { return contextSummary(message.tokens, this.modelContextLimit()); }
+    }
+    return '';
+  }
+  private assistantRateLabel(): string {
+    let end = -1;
+    for (let i = this.store.messages.length - 1; i >= 0; i--) {
+      if (this.store.messages[i].role === 'assistant') { end = i; break; }
+    }
+    if (end < 0) { return ''; }
+    let start = end;
+    while (start > 0 && this.store.messages[start - 1].role === 'assistant') { start--; }
+    let tokens = 0; let ms = 0;
+    for (let i = start; i <= end; i++) {
+      const message = this.store.messages[i];
+      if (!message.streamed) { return ''; }
+      tokens += generationTokenCount(message.tokens);
+      ms += message.generationMs !== undefined ? message.generationMs :
+        generationDurationMs(message.created, message.firstToken, message.streamed);
+    }
+    if (tokens <= 0 || ms <= 0) { return ''; }
+    return formatRate(tokens / (ms / 1000));
+  }
+  private messageAgentLabel(message: ChatMessage): string {
+    if (!message.agent) { return ''; }
+    return this.store.agents.find((agent: AgentItem) => agent.id === message.agent)?.name || message.agent;
+  }
+  private messageModelLabel(message: ChatMessage): string {
+    if (message.modelLabel) { return message.modelLabel; }
+    if (message.modelID) {
+      const model = this.store.models.find((item: ModelItem) => item.id === message.modelID);
+      return model?.label || message.modelID;
+    }
+    return '';
+  }
   private toolLabel(name: string): string {
     switch (name) {
       case 'read': case 'read_file': return '读取文件';
@@ -689,7 +732,8 @@ struct Index {
   private async pickSession(session: SessionItem): Promise<void> { this.dismissKeyboard(); this.closePopups(); this.sidebarOpen = false; this.follow = true; await this.store.openSession(session); }
   @Builder
   messageCard(message: ChatMessage) {
-    ConversationMessage({ message: message, thinking: reasoningInProgress(message), reasoningExpanded: this.reasoningExpanded(message),
+    ConversationMessage({ message: message, agentLabel: this.messageAgentLabel(message), modelLabel: this.messageModelLabel(message),
+      thinking: reasoningInProgress(message), reasoningExpanded: this.reasoningExpanded(message),
       onToggleReasoning: (): void => { this.toggleReasoning(message); },
       onTool: (tool: ToolItem): void => { this.follow = false; this.selectedTool = tool; this.openSheet('tool'); },
       onAttachment: (item: Attachment): void => { this.openAttachment(item); }, onOpenLink: (url: string): void => { this.openLink(url); }, onCopy: (text: string): void => { this.copy(text); } })
@@ -778,9 +822,33 @@ struct Index {
     }.width('100%').justifyContent(FlexAlign.Center)
   }
   @Builder
+  chatTelemetry() {
+    if (this.store.sessionID && (this.store.directory || this.assistantContextLabel() || this.assistantRateLabel())) {
+      Row({ space: 6 }) {
+        if (this.store.directory) {
+          SymbolGlyph($r('sys.symbol.folder')).fontSize(11).fontColor([C.muted])
+          Text(this.store.directory).id('chat-directory').fontSize(10.5).fontFamily('monospace').fontColor(C.secondary)
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+        } else { Blank().layoutWeight(1) }
+        if (this.assistantContextLabel()) {
+          Text(this.assistantContextLabel()).id('chat-context').fontSize(10.5).fontFamily('monospace').fontColor(C.secondary).maxLines(1)
+            .accessibilityText('上下文占用 ' + this.assistantContextLabel())
+        }
+        if (this.assistantContextLabel() && this.assistantRateLabel()) { Text('·').fontSize(10.5).fontFamily('monospace').fontColor(C.muted) }
+        if (this.assistantRateLabel()) {
+          Text(this.assistantRateLabel()).id('chat-rate').fontSize(10.5).fontFamily('monospace').fontColor(C.secondary).maxLines(1)
+            .accessibilityText('生成速率 ' + this.assistantRateLabel())
+        }
+      }.id('chat-telemetry').width('100%').constraintSize({ minHeight: 24 }).padding({ left: 10, right: 10, top: 4, bottom: 4 })
+        .backgroundColor(C.glass_fill).border({ width: 0.5, color: C.glass_stroke }).borderRadius(999)
+        .accessibilityText('项目目录、上下文占用与生成速率')
+    }
+  }
+  @Builder
   chatHeading() {
     Column({ space: 4 }) {
       this.chatStatusChip()
+      this.chatTelemetry()
       if (this.store.parentSessionID) {
         Row({ space: 8 }) {
           Text(this.store.branchBoundary ? '分叉会话 · ' + this.store.branchBoundary : '子会话')

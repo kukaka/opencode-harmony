@@ -1166,7 +1166,10 @@ export class AppStore {
         if (current && m.state !== 'completed' &&
           (epoch !== this.eventEpoch || current.text.length > m.text.length || current.reasoning.length > m.reasoning.length)) {
           return { id: m.id, role: m.role, text: current.text, reasoning: current.reasoning,
-            parts: current.parts, tools: m.tools, state: current.state, files: m.files };
+            parts: current.parts, tools: m.tools, state: current.state, files: m.files,
+            agent: m.agent || current.agent, modelID: m.modelID || current.modelID, modelLabel: m.modelLabel || current.modelLabel,
+            tokens: m.tokens || current.tokens, created: m.created || current.created, firstToken: m.firstToken || current.firstToken,
+            streamed: m.streamed || current.streamed, completed: m.completed || current.completed, generationMs: m.generationMs || current.generationMs };
         }
         return m;
       });
@@ -1317,7 +1320,9 @@ export class AppStore {
         const ready = file;
         this.messages = this.messages.map((m: ChatMessage): ChatMessage => m.id === message.id ? {
           id: m.id, role: m.role, text: m.text, reasoning: m.reasoning, parts: m.parts, tools: m.tools, state: m.state,
-          files: m.files?.map((f: Attachment): Attachment => f.id === item.id ? ready : f)
+          files: m.files?.map((f: Attachment): Attachment => f.id === item.id ? ready : f),
+          agent: m.agent, modelID: m.modelID, modelLabel: m.modelLabel, tokens: m.tokens,
+          created: m.created, firstToken: m.firstToken, streamed: m.streamed, completed: m.completed, generationMs: m.generationMs
         } : m);
       }
       return file || item;

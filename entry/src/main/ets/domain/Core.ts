@@ -46,8 +46,11 @@ export class SseParser {
 
 export interface ToolItem { id: string; name: string; status: string; input: string; output: string; }
 export interface TextPart { ordinal: number; type: string; text: string; ended?: boolean; }
+export interface MessageTokens { input: number; output: number; reasoning: number; cacheRead: number; cacheWrite: number; }
 export interface ChatMessage {
   id: string; role: string; text: string; reasoning: string; parts: TextPart[]; tools: ToolItem[]; state: string; files?: Attachment[];
+  agent?: string; modelID?: string; modelLabel?: string; tokens?: MessageTokens;
+  created?: number; firstToken?: number; streamed?: number; completed?: number; generationMs?: number;
 }
 export interface TextDraftPort {
   loadDraft(config: ServerConfig, directory: string, id: string): Promise<string>;
@@ -159,7 +162,9 @@ export function applyTextDelta(messages: ChatMessage[], id: string, ordinal: num
   parts.sort((a: TextPart, b: TextPart) => a.ordinal - b.ordinal);
   next[index] = { id: old.id, role: old.role, text: parts.filter((p: TextPart) => p.type === 'text').map((p: TextPart) => p.text).join('\n'),
     reasoning: parts.filter((p: TextPart) => p.type === 'reasoning').map((p: TextPart) => p.text).join('\n'),
-    parts: parts, tools: old.tools, state: old.state, files: old.files };
+    parts: parts, tools: old.tools, state: old.state, files: old.files,
+    agent: old.agent, modelID: old.modelID, modelLabel: old.modelLabel, tokens: old.tokens,
+    created: old.created, firstToken: old.firstToken, streamed: old.streamed, completed: old.completed, generationMs: old.generationMs };
   return next;
 }
 
@@ -424,11 +429,19 @@ export function activitySummary(message: ChatMessage): string {
   if (counts.tools) { parts.push(activityLabel(counts.tools, 'tool', 'tools')); }
   return parts.join(', ');
 }
+function generationWindowMs(created: number | undefined, firstToken: number | undefined, streamed: number | undefined): number {
+  if (!streamed) { return 0; }
+  const start = firstToken && firstToken > 0 ? firstToken : created;
+  if (!start || streamed <= start) { return 0; }
+  return streamed - start;
+}
 export function mergeAssistantMessages(group: ChatMessage[]): ChatMessage {
   if (group.length === 1) { return group[0]; }
   const last = group[group.length - 1];
   const parts: TextPart[] = []; const tools: ToolItem[] = []; const files: Attachment[] = [];
   let text = ''; let reasoning = ''; let ordinal = 0;
+  let agent = ''; let modelID = ''; let modelLabel = ''; let tokens: MessageTokens | undefined = undefined; let created = 0; let completed = 0;
+  let output = 0; let reasoningTokens = 0; let hasTokens = false; let generationMs = 0; let allTimed = true;
   group.forEach((message: ChatMessage) => {
     let counted = false;
     message.parts.forEach((part: TextPart) => {
@@ -439,9 +452,30 @@ export function mergeAssistantMessages(group: ChatMessage[]): ChatMessage {
     message.tools.forEach((tool: ToolItem) => { tools.push(tool); });
     (message.files || []).forEach((file: Attachment) => { files.push(file); });
     if (message.text) { text = text ? text + '\n\n' + message.text : message.text; }
+    if (message.agent) { agent = message.agent; }
+    if (message.modelID) { modelID = message.modelID; }
+    if (message.modelLabel) { modelLabel = message.modelLabel; }
+    if (message.tokens) {
+      tokens = message.tokens; created = message.created || created; completed = message.completed || completed;
+      hasTokens = true;
+      output += message.tokens.output >= 0 ? message.tokens.output : 0;
+      reasoningTokens += message.tokens.reasoning >= 0 ? message.tokens.reasoning : 0;
+    }
+    if (message.generationMs !== undefined) {
+      if (message.generationMs > 0) { generationMs += message.generationMs; } else { allTimed = false; }
+    } else {
+      const ms = generationWindowMs(message.created, message.firstToken, message.streamed);
+      if (message.streamed) { generationMs += ms; } else { allTimed = false; }
+    }
   });
+  const mergedTokens: MessageTokens | undefined = tokens ? {
+    input: tokens.input, output: hasTokens ? output : tokens.output, reasoning: hasTokens ? reasoningTokens : tokens.reasoning,
+    cacheRead: tokens.cacheRead, cacheWrite: tokens.cacheWrite
+  } : undefined;
   return { id: last.id, role: 'assistant', text: text, reasoning: reasoning, parts: parts, tools: tools, state: last.state,
-    files: files.length ? files : undefined };
+    files: files.length ? files : undefined, agent: agent || undefined, modelID: modelID || undefined,
+    modelLabel: modelLabel || undefined, tokens: mergedTokens, created: created || undefined, completed: completed || undefined,
+    generationMs: allTimed ? generationMs : 0 };
 }
 export function conversationTurns(messages: ChatMessage[]): ChatMessage[] {
   const output: ChatMessage[] = []; let group: ChatMessage[] = [];
@@ -474,7 +508,10 @@ export function conversationLocation(messages: ChatMessage[], messageID: string)
 }
 
 export function messageKey(message: ChatMessage): string {
-  const text = message.text + '\u0000' + message.reasoning + '\u0000' + JSON.stringify(message.tools) + JSON.stringify((message.files || []).map((f: Attachment) => [f.id, f.name, f.mime, f.data.length, f.fingerprint || '', f.error || ''])) + message.parts.map((p: TextPart) => String(p.ended)).join(',');
+  const text = message.text + '\u0000' + message.reasoning + '\u0000' + JSON.stringify(message.tools) + JSON.stringify((message.files || []).map((f: Attachment) => [f.id, f.name, f.mime, f.data.length, f.fingerprint || '', f.error || ''])) + message.parts.map((p: TextPart) => String(p.ended)).join(',') +
+    '\u0000' + (message.agent || '') + '\u0000' + (message.modelID || '') + '\u0000' + (message.modelLabel || '') +
+    '\u0000' + (message.tokens ? JSON.stringify(message.tokens) : '') + '\u0000' + String(message.created || 0) + '\u0000' + String(message.firstToken || 0) +
+    '\u0000' + String(message.streamed || 0) + '\u0000' + String(message.completed || 0) + '\u0000' + String(message.generationMs || 0);
   let hash = 2166136261;
   for (let i = 0; i < text.length; i++) hash = Math.imul(hash ^ text.charCodeAt(i), 16777619);
   return message.id + ':' + (hash >>> 0) + ':' + message.state;
@@ -559,7 +596,9 @@ export function boundMessageAttachments(messages: ChatMessage[], limit: number =
       if (bytes + size <= limit) { bytes += size; return file; }
       removed = true; return { id: file.id, name: file.name, mime: file.mime, size: file.size, data: '', fingerprint: file.fingerprint, remoteHash: file.remoteHash, remoteMessage: file.remoteMessage, remoteIndex: file.remoteIndex, error: '预览已释放，点按重新读取' };
     });
-    if (removed) { changed = true; result[i] = { id: message.id, role: message.role, text: message.text, reasoning: message.reasoning, parts: message.parts, tools: message.tools, state: message.state, files: files }; }
+    if (removed) { changed = true; result[i] = { id: message.id, role: message.role, text: message.text, reasoning: message.reasoning, parts: message.parts, tools: message.tools, state: message.state, files: files,
+      agent: message.agent, modelID: message.modelID, modelLabel: message.modelLabel, tokens: message.tokens,
+      created: message.created, firstToken: message.firstToken, streamed: message.streamed, completed: message.completed, generationMs: message.generationMs }; }
   }
   return changed ? result : messages;
 }

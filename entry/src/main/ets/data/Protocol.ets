@@ -8,7 +8,7 @@ import { http } from '@kit.NetworkKit';
 import { util } from '@kit.ArkTS';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { DEDICATED_CA, DEDICATED_SPKI } from './DedicatedTrust';
-import { ChatMessage, TextPart, ToolItem, SseParser, SseFrame, ServerConfig, ProjectItem, SessionItem,
+import { ChatMessage, TextPart, ToolItem, MessageTokens, SseParser, SseFrame, ServerConfig, ProjectItem, SessionItem,
   SessionPage, PendingItem, TimelineEntry, ModelItem, Interaction, FormField, Choice, FileItem, DiffItem, FieldValue, FormCondition, FieldConstraints, ApprovalPreview, ApprovalFile, previewText } from '../domain/Core';
 
 export type Json = Record<string, Object>;
@@ -94,6 +94,60 @@ export function parseUsage(detail: Json): SessionUsage {
     const tokens = object(detail['tokens']); const cache = object(tokens['cache']);
     return { input: usageValue(tokens['input']), output: usageValue(tokens['output']), reasoning: usageValue(tokens['reasoning']), cacheRead: usageValue(cache['read']), cacheWrite: usageValue(cache['write']), cost: usageValue(detail['cost']) };
   }
+
+export function parseMessageTokens(value: Object | undefined): MessageTokens | undefined {
+  if (value === undefined || value === null || typeof value !== 'object') { return undefined; }
+  const tokens = object(value); const cache = object(tokens['cache']);
+  const present = tokens['input'] !== undefined || tokens['output'] !== undefined || tokens['reasoning'] !== undefined ||
+    tokens['cacheRead'] !== undefined || tokens['cacheWrite'] !== undefined || cache['read'] !== undefined || cache['write'] !== undefined;
+  if (!present) { return undefined; }
+  const read = usageValue(cache['read']); const write = usageValue(cache['write']);
+  return { input: usageValue(tokens['input']), output: usageValue(tokens['output']), reasoning: usageValue(tokens['reasoning']),
+    cacheRead: read >= 0 ? read : usageValue(tokens['cacheRead']),
+    cacheWrite: write >= 0 ? write : usageValue(tokens['cacheWrite']) };
+}
+
+function messageModelID(m: Json, payload: Json, info: Json): string {
+  const raw = m['model'] !== undefined ? m['model'] : payload['model'] !== undefined ? payload['model'] : info['model'];
+  let provider = ''; let id = '';
+  if (typeof raw === 'string') { id = raw as string; }
+  else if (raw !== undefined && raw !== null && typeof raw === 'object') {
+    const model = object(raw);
+    provider = string(model['providerID'], string(model['provider']));
+    id = string(model['id'], string(model['modelID'], string(model['model'])));
+  }
+  if (!provider) { provider = string(m['providerID'], string(payload['providerID'], string(info['providerID']))); }
+  if (!id) { id = string(m['modelID'], string(payload['modelID'], string(info['modelID']))); }
+  if (!id) { return ''; }
+  return provider && id.indexOf(provider + '/') !== 0 ? provider + '/' + id : id;
+}
+
+function messageModelLabel(m: Json, payload: Json, info: Json): string {
+  const raw = m['model'] !== undefined ? m['model'] : payload['model'] !== undefined ? payload['model'] : info['model'];
+  if (raw !== undefined && raw !== null && typeof raw === 'object') {
+    const model = object(raw);
+    const label = string(model['name'], string(model['label']));
+    if (label) { return label; }
+  }
+  return string(m['modelName'], string(payload['modelName'], string(info['modelName'])));
+}
+
+function messageAgent(m: Json, payload: Json, info: Json): string {
+  return string(m['agent'], string(m['mode'], string(payload['agent'], string(payload['mode'], string(info['agent'], string(info['mode']))))));
+}
+
+function messageTokens(m: Json, payload: Json, info: Json): MessageTokens | undefined {
+  const candidates: Object[] = [];
+  if (m['tokens'] !== undefined) { candidates.push(m['tokens']); }
+  if (payload['tokens'] !== undefined) { candidates.push(payload['tokens']); }
+  if (info['tokens'] !== undefined) { candidates.push(info['tokens']); }
+  if (m['usage'] !== undefined) { candidates.push(m['usage']); }
+  for (let i = 0; i < candidates.length; i++) {
+    const parsed = parseMessageTokens(candidates[i]);
+    if (parsed) { return parsed; }
+  }
+  return undefined;
+}
 
 export function parseCompactRecord(value: Object): CompactRecord {
     const message = object(value); const state = string(message['status']);
@@ -294,7 +348,8 @@ export class Protocol {
   }
   parseMessages(response: Object): ChatMessage[] {
     return rows(response).slice().reverse().map((v: Object): ChatMessage => {
-      const m = object(v); const role = string(m['type']); const parts: TextPart[] = []; const tools: ToolItem[] = [];
+      const m = object(v); const payload = object(m['payload']); const info = object(m['info']);
+      const role = string(m['type']); const parts: TextPart[] = []; const tools: ToolItem[] = [];
       list(m['content']).forEach((content: Object, ordinal: number) => {
         const p = object(content); const type = string(p['type']);
         if (type === 'text' || type === 'reasoning') { parts.push({ ordinal: ordinal, type: type, text: string(p['text']), ended: !!object(p['time'])['completed'] || !!object(m['time'])['completed'] || list(m['content']).slice(ordinal + 1).some((later: Object) => string(object(later)['type']) !== 'reasoning') }); }
@@ -308,6 +363,13 @@ export class Protocol {
       const failure = object(m['error']);
       const text = role === 'user' ? string(m['text'], string(object(m['payload'])['text'])) :
         parts.filter((p: TextPart) => p.type === 'text').map((p: TextPart) => p.text).join('\n') || (role === 'assistant' ? (failure['message'] ? '模型调用失败：' + string(failure['message']).slice(0, 500) : '') : role === 'compaction' ? (m['status'] === 'completed' ? '上下文压缩已完成' : m['status'] === 'failed' ? '上下文压缩失败' : '正在压缩上下文') : role === 'model-switched' ? '会话模型已切换' : role === 'agent-switched' ? 'Agent 已切换' : role === 'location-switched' ? '工作目录已切换' : '会话状态已更新');
+      const time = object(m['time']); const payloadTime = object(payload['time']);
+      const created = Number(time['created'] !== undefined ? time['created'] : payloadTime['created']) || 0;
+      const firstToken = Number(time['firstToken'] !== undefined ? time['firstToken'] : payloadTime['firstToken']) || 0;
+      const streamed = Number(time['streamed'] !== undefined ? time['streamed'] : payloadTime['streamed']) || 0;
+      const completed = Number(time['completed'] !== undefined ? time['completed'] : payloadTime['completed']) || 0;
+      const modelID = messageModelID(m, payload, info); const modelLabel = messageModelLabel(m, payload, info);
+      const agent = messageAgent(m, payload, info); const tokens = messageTokens(m, payload, info);
       return { id: string(m['id']), role: role, text: text,
         reasoning: parts.filter((p: TextPart) => p.type === 'reasoning').map((p: TextPart) => p.text).join('\n'),
         files: list(m['files']).slice(0, 4).map((v: Object, index: number): Attachment => {
@@ -316,7 +378,10 @@ export class Protocol {
           return /^[a-f0-9]{64}$/.test(hash) ? { id: item.id, name: item.name, mime: item.mime, data: '', size: Number(file['size']) || 0,
             fingerprint: hash, remoteHash: hash, remoteMessage: string(m['id']), remoteIndex: index } : item;
         }),
-        parts: parts, tools: tools, state: m['finish'] === 'error' ? 'failed' : object(m['time'])['completed'] ? 'completed' : 'streaming' };
+        parts: parts, tools: tools, state: m['finish'] === 'error' ? 'failed' : object(m['time'])['completed'] ? 'completed' : 'streaming',
+        agent: agent || undefined, modelID: modelID || undefined, modelLabel: modelLabel || undefined,
+        tokens: tokens, created: created || undefined, firstToken: firstToken || undefined, streamed: streamed || undefined,
+        completed: completed || undefined };
     }).filter((m: ChatMessage) => m.id.length > 0 && m.role !== 'idle');
   }
   parseTimeline(response: Object): TimelineEntry[] {

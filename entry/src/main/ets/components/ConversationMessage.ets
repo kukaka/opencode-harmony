@@ -2,11 +2,14 @@ import { Attachment } from '../domain/Attachments';
 import { AttachmentStrip } from './AttachmentStrip';
 import { HarmonyColors as C } from '../presentation/HarmonyColors';
 import { ChatMessage, ToolItem, activitySummary, hasActivity, toolStatus, toolSummary } from '../domain/Core';
+import { durationMs, formatDuration, formatRate, generationDurationMs, tokenRate } from '../domain/SessionUsage';
 import { MarkdownText } from './MarkdownText';
 
 @Component
 export struct ConversationMessage {
   @Prop message: ChatMessage = { id: '', role: '', text: '', reasoning: '', tools: [], parts: [], state: 'completed' };
+  @Prop agentLabel: string = '';
+  @Prop modelLabel: string = '';
   @Prop thinking: boolean = false;
   @Prop reasoningExpanded: boolean = false;
   onCopy: (text: string) => void = (): void => {};
@@ -38,6 +41,26 @@ export struct ConversationMessage {
     if (status === 'completed') { return C.success; }
     if (status === 'running') { return C.accent; }
     return C.muted;
+  }
+  private metaAgent(): string {
+    return this.agentLabel || this.message.agent || '';
+  }
+  private metaModel(): string {
+    return this.modelLabel || this.message.modelLabel || this.message.modelID || '';
+  }
+  private metaDuration(): string {
+    if (this.message.state === 'streaming') { return ''; }
+    return formatDuration(durationMs(this.message.created, this.message.completed));
+  }
+  private metaRate(): string {
+    if (this.message.state === 'streaming') { return ''; }
+    if (this.message.generationMs === undefined && !this.message.streamed) { return ''; }
+    const ms = this.message.generationMs !== undefined ? this.message.generationMs :
+      generationDurationMs(this.message.created, this.message.firstToken, this.message.streamed);
+    return formatRate(tokenRate(this.message.tokens, ms));
+  }
+  private hasMeta(): boolean {
+    return this.message.role === 'assistant' && (!!this.metaAgent() || !!this.metaModel() || !!this.metaDuration() || !!this.metaRate());
   }
   build() {
     if (this.message.role === 'user') {
@@ -108,6 +131,26 @@ export struct ConversationMessage {
         }
         if (!this.message.text && !this.message.reasoning && !this.message.tools.length && !this.message.files?.length) {
           Text('正在等待回复…').fontSize(15).fontColor(C.muted).wordBreak(WordBreak.BREAK_WORD)
+        }
+        if (this.hasMeta()) {
+          Row({ space: 5 }) {
+            if (this.metaAgent()) {
+              Text(this.metaAgent()).id('message-agent-' + this.message.id).fontSize(11.5).fontFamily('monospace').fontColor(C.accent).maxLines(1)
+            }
+            if (this.metaAgent() && this.metaModel()) { Text('·').fontSize(11.5).fontFamily('monospace').fontColor(C.muted) }
+            if (this.metaModel()) {
+              Text(this.metaModel()).id('message-model-' + this.message.id).fontSize(11.5).fontFamily('monospace').fontColor(C.secondary).maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
+            }
+            if ((this.metaAgent() || this.metaModel()) && this.metaDuration()) { Text('·').fontSize(11.5).fontFamily('monospace').fontColor(C.muted) }
+            if (this.metaDuration()) {
+              Text(this.metaDuration()).id('message-duration-' + this.message.id).fontSize(11.5).fontFamily('monospace').fontColor(C.muted).maxLines(1)
+            }
+            if (this.metaDuration() && this.metaRate()) { Text('·').fontSize(11.5).fontFamily('monospace').fontColor(C.muted) }
+            if (this.metaRate()) {
+              Text(this.metaRate()).id('message-rate-' + this.message.id).fontSize(11.5).fontFamily('monospace').fontColor(C.muted).maxLines(1)
+            }
+          }.id('message-meta-' + this.message.id).width('100%').padding({ left: 0, right: 0, top: 2, bottom: 2 })
         }
       }.alignItems(HorizontalAlign.Start).width('100%').padding({ top: 4, bottom: 6 }).justifyContent(FlexAlign.Start)
     }
